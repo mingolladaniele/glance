@@ -33,7 +33,11 @@ pub enum Cmd {
     Opened,
     Focus(i32),
     Close(String),
-    Add { title: String, day: i32 },
+    Add {
+        title: String,
+        day: i32,
+        priority: u8,
+    },
     Dismiss(String),
     Connect,
     Connected(Result<String, String>),
@@ -247,7 +251,11 @@ impl Worker {
                 }
             }
             Cmd::Close(id) => self.close_task(id),
-            Cmd::Add { title, day } => self.add_task(title, day),
+            Cmd::Add {
+                title,
+                day,
+                priority,
+            } => self.add_task(title, day, priority),
             Cmd::Dismiss(id) => {
                 self.snap.dismissed.push(id);
                 let n = self.snap.dismissed.len();
@@ -544,7 +552,7 @@ impl Worker {
         self.save_cache();
     }
 
-    fn add_task(&mut self, title: String, day: i32) {
+    fn add_task(&mut self, title: String, day: i32, priority: u8) {
         if self.cfg.todoist().is_none() {
             return;
         }
@@ -552,14 +560,14 @@ impl Worker {
         self.snap.tasks.push(LiveTask {
             id: format!("local-{}", self.local_id),
             title: title.clone(),
-            priority: 4,
+            priority,
             day,
             done: false,
         });
         let (y, m, d) = data::civil_from_days(day);
         let date = format!("{y:04}-{m:02}-{d:02}");
         let token = self.cfg.todoist_token.clone();
-        match todoist::add(&self.agent, &token, &title, &date) {
+        match todoist::add(&self.agent, &token, &title, &date, priority) {
             Ok(()) => {
                 log("todoist: task added");
                 self.refresh_tasks();

@@ -552,8 +552,11 @@ impl App {
     }
 
     fn add_task(&mut self) {
-        let title = self.panel.input.trim().to_string();
+        let text = self.panel.input.trim().to_string();
         self.panel.input.clear();
+        let Some((title, priority)) = todoist::parse_new_task(&text) else {
+            return;
+        };
         let mut chars = title.chars();
         let Some(first) = chars.next() else {
             return;
@@ -565,6 +568,7 @@ impl App {
             self.sync.send(sync::Cmd::Add {
                 title: title.clone(),
                 day,
+                priority,
             });
         }
         self.panel
@@ -575,7 +579,7 @@ impl App {
             .tasks
             .push(Task {
                 title,
-                priority: 4,
+                priority,
                 done: false,
                 late: None,
                 id: None,

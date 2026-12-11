@@ -42,6 +42,47 @@ fn ui_priority(api: u8) -> u8 {
     5 - api.clamp(1, 4)
 }
 
+/// The inverse of [`ui_priority`]: the value Todoist stores for a UI priority.
+fn api_priority(ui: u8) -> u8 {
+    5 - ui.clamp(1, 4)
+}
+
+/// Splits the optional priority token out of a new task title.
+///
+/// A token is `p1`..`p4` as a whole word, in any case; the first one found is
+/// removed from the title and the spaces it leaves behind are collapsed. The
+/// priority is in the UI scale, where 1 is the highest, and defaults to 4 when
+/// no token is given. Returns `None` when nothing but a token was typed, so an
+/// input like `p1` alone does not create a task.
+pub fn parse_new_task(text: &str) -> Option<(String, u8)> {
+    let mut priority = 4;
+    let mut found = false;
+    let mut words: Vec<&str> = Vec::new();
+    for word in text.split_whitespace() {
+        if !found {
+            if let Some(p) = token_priority(word) {
+                priority = p;
+                found = true;
+                continue;
+            }
+        }
+        words.push(word);
+    }
+    let title = words.join(" ");
+    (!title.is_empty()).then_some((title, priority))
+}
+
+fn token_priority(word: &str) -> Option<u8> {
+    let b = word.as_bytes();
+    if b.len() != 2 || !b[0].eq_ignore_ascii_case(&b'p') {
+        return None;
+    }
+    match b[1] {
+        b'1'..=b'4' => Some(b[1] - b'0'),
+        _ => None,
+    }
+}
+
 pub fn parse_active(text: &str, out: &mut Vec<LiveTask>) -> Result<Option<String>, NetErr> {
     let p: Page = parse(text)?;
     for t in p.results {
@@ -145,9 +186,19 @@ pub fn close(agent: &ureq::Agent, token: &str, id: &str) -> Result<(), NetErr> {
     call(req, Some(Body::Empty)).map(|_| ())
 }
 
-pub fn add(agent: &ureq::Agent, token: &str, title: &str, date: &str) -> Result<(), NetErr> {
+pub fn add(
+    agent: &ureq::Agent,
+    token: &str,
+    title: &str,
+    date: &str,
+    priority: u8,
+) -> Result<(), NetErr> {
     let req = auth(agent.post(&format!("{API}/tasks")), token);
-    let body = serde_json::json!({ "content": title, "due_date": date });
+    let body = serde_json::json!({
+        "content": title,
+        "due_date": date,
+        "priority": api_priority(priority),
+    });
     call(req, Some(Body::Json(body))).map(|_| ())
 }
 
@@ -198,6 +249,31 @@ mod tests {
             None
         );
         assert!(parse_active("<html>", &mut out).is_err());
+    }
+
+    #[test]
+    fn new_task_priority_tokens() {
+        let p = parse_new_task;
+        let s = |t: &str, n: u8| Some((t.to_string(), n));
+        assert_eq!(p("spesa p1"), s("spesa", 1));
+        assert_eq!(p("P2 chiamare"), s("chiamare", 2));
+        assert_eq!(p("p4 x"), s("x", 4));
+        assert_eq!(p("p1"), None, "a token alone leaves no title");
+        assert_eq!(p("capitolo p1x"), s("capitolo p1x", 4), "whole words only");
+        assert_eq!(p("apple p1"), s("apple", 1));
+        assert_eq!(p("  call   bank  p3 "), s("call bank", 3));
+        assert_eq!(p("spesa"), s("spesa", 4));
+    }
+
+    #[test]
+    fn card_priority_matches_api() {
+        let (title, ui) = parse_new_task("spesa p1").expect("a title");
+        assert_eq!(title, "spesa");
+        assert_eq!(ui, 1, "P1 is the highest priority in the UI scale");
+        assert_eq!(api_priority(ui), 4, "Todoist stores P1 as 4");
+        for ui in 1..=4 {
+            assert_eq!(ui_priority(api_priority(ui)), ui);
+        }
     }
 
     #[test]
