@@ -1,0 +1,82 @@
+{
+  "kind": "calendar#events",
+  "summary": "primary@example.com",
+  "timeZone": "Europe/Madrid",
+  "nextPageToken": "page2",
+  "items": [
+    {
+      "id": "e1",
+      "status": "confirmed",
+      "htmlLink": "https://www.google.com/calendar/event?eid=abc",
+      "summary": "Standup",
+      "start": { "dateTime": "2026-12-10T09:30:00+01:00", "timeZone": "Europe/Madrid" },
+      "end": { "dateTime": "2026-12-10T09:45:00+01:00", "timeZone": "Europe/Madrid" },
+      "iCalUID": "u1@google.com",
+      "hangoutLink": "https://meet.google.com/aaa-bbbb-ccc",
+      "attendees": [
+        { "email": "me@example.com", "self": true, "responseStatus": "accepted" },
+        { "email": "ana@example.com", "responseStatus": "accepted" }
+      ],
+      "eventType": "default"
+    },
+    {
+      "id": "e2",
+      "status": "confirmed",
+      "summary": "Offsite",
+      "start": { "date": "2026-12-10" },
+      "end": { "date": "2026-12-12" },
+      "iCalUID": "u2@google.com",
+      "eventType": "default"
+    },
+    {
+      "id": "e3",
+      "status": "cancelled",
+      "summary": "Cancelled sync",
+      "start": { "dateTime": "2026-12-10T11:00:00+01:00" },
+      "end": { "dateTime": "2026-12-10T12:00:00+01:00" },
+      "iCalUID": "u3@google.com"
+    },
+    {
+      "id": "e4",
+      "status": "confirmed",
+      "summary": "Declined party",
+      "start": { "dateTime": "2026-12-10T18:00:00+01:00" },
+      "end": { "dateTime": "2026-12-10T20:00:00+01:00" },
+      "iCalUID": "u4@google.com",
+      "attendees": [{ "email": "me@example.com", "self": true, "responseStatus": "declined" }]
+    },
+    {
+      "id": "e5",
+      "status": "confirmed",
+      "colorId": "11",
+      "start": { "dateTime": "2026-12-10T12:00:00Z" },
+      "end": { "dateTime": "2026-12-10T13:00:00Z" },
+      "iCalUID": "u5@google.com"
+    },
+    {
+      "id": "e6",
+      "status": "confirmed",
+      "summary": "Late call",
+      "start": { "dateTime": "2026-12-10T22:00:00Z" },
+      "end": { "dateTime": "2026-12-10T23:30:00Z" },
+      "iCalUID": "u6@google.com"
+    },
+    {
+      "id": "e7",
+      "status": "confirmed",
+      "summary": "Zoom review",
+      "location": "https://us02web.zoom.us/j/123456?pwd=xyz",
+      "start": { "dateTime": "2026-12-11T10:00:00+01:00" },
+      "end": { "dateTime": "2026-12-11T11:00:00+01:00" }
+    },
+    {
+      "id": "e8",
+      "status": "confirmed",
+      "summary": "Home",
+      "eventType": "workingLocation",
+      "start": { "date": "2026-12-10" },
+      "end": { "date": "2026-12-11" },
+      "iCalUID": "u8@google.com"
+    }
+  ]
+}

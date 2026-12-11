@@ -1,0 +1,51 @@
+<p align="center"><img src="docs/icon.png" width="96" alt="Glance icon"></p>
+
+# Glance
+
+To see my day I kept Todoist, Google Calendar and Gmail open in three Chrome tabs: a lot of RAM and a lot of attention for a quick look.
+
+Glance shows today's events, tasks and mails to reply to in one small panel next to the Windows 11 tray icon. No browser. Measured on the installed release exe with real accounts: 0.6 to 2.2 MB private working set at rest, 6 to 7 MB with the panel open.
+
+<p align="center"><img src="docs/panel.png" width="450" alt="Glance panel with sample data"></p>
+
+## Use
+
+- Hover or click the tray icon to open the panel. Arrow keys change day, T goes back to today.
+- Click a task circle to complete it, type in "Add task" to add one. Click an event or a task to open it in Google Calendar or Todoist. Hover a mail to reply, archive or open it in Gmail.
+- Right click the tray icon for Connect Google, the config file, Start at login and Quit.
+
+## Install
+
+1. Download `glance-setup-<version>.exe` from [Releases](../../releases) and run it. No admin rights: it installs for your Windows user only.
+2. The installer is not signed, so SmartScreen may warn: click "More info", then "Run anyway".
+3. Glance starts in the tray. Search "Glance" in Start to open it again later.
+
+Uninstall from Settings > Apps > Installed apps. Your settings and tokens stay in `%APPDATA%\Glance` until you delete that folder.
+
+## Setup keys
+
+With no keys Glance shows sample data. The keys are your own: a Todoist API token, and a Google OAuth client from your own Google Cloud project, where only the accounts you add as test users (or anyone, if you publish the app) can sign in. Nothing goes to the author. Steps: [Keys in detail](#keys-in-detail).
+
+## Build
+
+Rust stable with the MSVC toolchain.
+
+```
+cargo build --release
+cargo test
+```
+
+`pwsh -File scripts\build-installer.ps1` builds `target\installer\glance-setup-<version>.exe` with [Inno Setup 6](https://jrsoftware.org/inno-setup). `pwsh -File scripts\install.ps1` also installs it silently. `cargo run --example make_icon` regenerates `resources\glance.ico` from the tray glyph.
+
+## Keys in detail
+
+1. In [Google Cloud Console](https://console.cloud.google.com/) create a project and enable "Google Calendar API" and "Gmail API".
+2. In Google Auth Platform, click Get started: audience "External", your email as support and contact email. In Audience add your Gmail address under Test users.
+3. In Clients, create a "Desktop app" client and copy the client ID and secret.
+4. In Todoist, Settings > Integrations > Developer, copy the API token.
+5. Right click the tray icon, "Open config file", paste `todoist_token`, `google_client_id` and `google_client_secret`, save.
+6. Right click the tray icon, "Connect Google", allow Calendar and Gmail (click Continue on the "Google hasn't verified this app" page).
+
+In Testing mode Google expires the sign-in after 7 days and the panel asks you to reconnect. Publishing the app in Audience avoids that.
+
+Privacy: read-only Google scopes (`calendar.readonly`, `gmail.readonly`), OAuth with PKCE on a loopback port, refresh token and data cache encrypted with DPAPI in `%APPDATA%\Glance`. Archive in Glance only hides a mail locally.

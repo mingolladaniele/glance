@@ -1,0 +1,43 @@
+{
+  "kind": "calendar#calendarList",
+  "etag": "\"p32g9nb5bt6fva0g\"",
+  "nextSyncToken": "CKCbrKvpn_ECEhZwcmltYXJ5QGV4YW1wbGUuY29t",
+  "items": [
+    {
+      "kind": "calendar#calendarListEntry",
+      "id": "primary@example.com",
+      "summary": "primary@example.com",
+      "timeZone": "Europe/Madrid",
+      "colorId": "14",
+      "backgroundColor": "#9fe1e7",
+      "foregroundColor": "#000000",
+      "selected": true,
+      "accessRole": "owner",
+      "primary": true
+    },
+    {
+      "kind": "calendar#calendarListEntry",
+      "id": "work@example.com",
+      "summary": "Work",
+      "backgroundColor": "#123456",
+      "selected": true,
+      "accessRole": "reader"
+    },
+    {
+      "kind": "calendar#calendarListEntry",
+      "id": "hidden@example.com",
+      "summary": "Hidden",
+      "backgroundColor": "#16a765",
+      "selected": true,
+      "hidden": true,
+      "accessRole": "reader"
+    },
+    {
+      "kind": "calendar#calendarListEntry",
+      "id": "en.spain#holiday@group.v.calendar.google.com",
+      "summary": "Holidays",
+      "backgroundColor": "#16a765",
+      "accessRole": "reader"
+    }
+  ]
+}

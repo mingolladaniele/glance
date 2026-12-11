@@ -1,0 +1,37 @@
+{
+  "results": [
+    {
+      "id": "task-0001",
+      "user_id": "1",
+      "project_id": "project-0001",
+      "content": "Reply about the contract",
+      "description": "",
+      "priority": 4,
+      "due": { "date": "2026-12-09", "timezone": null, "string": "yesterday", "lang": "en", "is_recurring": false },
+      "checked": false,
+      "child_order": 1
+    },
+    {
+      "id": "task-0002",
+      "content": "Pay the rent",
+      "priority": 3,
+      "due": { "date": "2026-12-10T10:00:00.000000", "timezone": null, "string": "today 10am", "lang": "en", "is_recurring": true },
+      "checked": false
+    },
+    {
+      "id": "task-0003",
+      "content": "No date",
+      "priority": 1,
+      "due": null,
+      "checked": false
+    },
+    {
+      "id": "task-0004",
+      "content": "Call Luca",
+      "priority": 1,
+      "due": { "date": "2026-12-11", "string": "tomorrow", "is_recurring": false },
+      "checked": false
+    }
+  ],
+  "next_cursor": "cursor-2"
+}

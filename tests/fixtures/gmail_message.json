@@ -1,0 +1,18 @@
+{
+  "id": "18c0ffee00000001",
+  "threadId": "18c0ffee000000aa",
+  "labelIds": ["UNREAD", "IMPORTANT", "CATEGORY_PERSONAL", "INBOX"],
+  "snippet": "Here is the last version of the contract",
+  "payload": {
+    "partId": "",
+    "mimeType": "multipart/alternative",
+    "headers": [
+      { "name": "Date", "value": "Wed, 9 Dec 2026 18:02:11 +0100" },
+      { "name": "From", "value": "Ana Example <ana@example.com>" },
+      { "name": "subject", "value": "Contract, last version" }
+    ]
+  },
+  "sizeEstimate": 5120,
+  "historyId": "123456",
+  "internalDate": "1796922131000"
+}

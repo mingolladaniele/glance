@@ -1,0 +1,983 @@
+use windows::core::{w, Result};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::data::{day_label, duration, hm, weekday, Store};
+
+pub const WIDTH: f32 = 360.0;
+pub const MAX_H: f32 = 640.0;
+pub const HEAD_H: f32 = 42.0;
+const RIGHT: f32 = 344.0;
+
+type Color = [f32; 4];
+
+const fn white(a: f32) -> Color {
+    [1.0, 1.0, 1.0, a]
+}
+
+fn rgb(hex: u32, a: f32) -> Color {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+        a,
+    ]
+}
+
+const TEXT: Color = white(1.0);
+const TEXT2: Color = white(0.79);
+const TEXT3: Color = white(0.54);
+const TEXT4: Color = white(0.36);
+const STROKE: Color = white(0.08);
+const HOVER: Color = white(0.07);
+const PRESS: Color = white(0.10);
+const TINT: Color = [0.11, 0.11, 0.115, 0.55];
+const NOW: u32 = 0xff8a80;
+const ACCENT: u32 = 0x60cdff;
+
+fn priority_color(p: u8, a: f32) -> Color {
+    match p {
+        1 => rgb(0xff7066, a),
+        2 => rgb(0xffa159, a),
+        3 => rgb(0x5297ff, a),
+        _ => white(0.5 * a),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Prev,
+    Next,
+    Today,
+    Event(usize),
+    Join(usize),
+    Task(usize),
+    Check(usize),
+    Add,
+    Mail(usize),
+    Reply(usize),
+    Archive(usize),
+    Open(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Font {
+    Day,
+    Sec,
+    Small,
+    SmallBold,
+    Body,
+    BodyBold,
+    Sub,
+    Tiny,
+}
+
+#[derive(Clone, Copy)]
+enum Ic {
+    Prev,
+    Next,
+    Plus,
+    Check,
+    Reply,
+    Archive,
+    Open,
+}
+
+const ICONS: [(&str, f32); 7] = [
+    ("M8.5 3L4.5 7l4 4", 1.4),
+    ("M5.5 3l4 4-4 4", 1.4),
+    ("M7 2v10M2 7h10", 1.5),
+    ("M2 5.2l2 2 4-4.4", 1.8),
+    ("M6 4L2.5 7.5 6 11M2.5 7.5h7a4 4 0 014 4V13", 1.4),
+    ("M3 2.75h10a1 1 0 011 1v1a1 1 0 01-1 1H3a1 1 0 01-1-1v-1a1 1 0 011-1zM3 5.75v6.5a1 1 0 001 1h8a1 1 0 001-1v-6.5M6.5 8.5h3", 1.4),
+    ("M9 2.5h4.5V7M13.5 2.5L7.5 8.5M11.5 9.5v3a1 1 0 01-1 1h-7a1 1 0 01-1-1v-7a1 1 0 011-1h3", 1.4),
+];
+
+enum Prim {
+    Fill(D2D_RECT_F, f32, Color),
+    Text {
+        r: D2D_RECT_F,
+        s: String,
+        f: Font,
+        c: Color,
+        right: bool,
+        strike: bool,
+    },
+    Icon(Ic, f32, f32, Color),
+    Circle(f32, f32, f32, Option<Color>, Option<Color>),
+    Line(f32, f32, f32, Color),
+    Clip(bool),
+}
+
+fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn d2d_color(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c[0],
+        g: c[1],
+        b: c[2],
+        a: c[3],
+    }
+}
+
+pub struct Gfx {
+    factory: ID2D1Factory,
+    dw: IDWriteFactory,
+    fonts: Vec<IDWriteTextFormat>,
+    icons: Vec<ID2D1PathGeometry>,
+    stroke: ID2D1StrokeStyle,
+    rt: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
+    gpu: bool,
+}
+
+impl Gfx {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let specs: [(f32, DWRITE_FONT_WEIGHT); 8] = [
+                (14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                (12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                (12.0, DWRITE_FONT_WEIGHT_NORMAL),
+                (12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                (14.0, DWRITE_FONT_WEIGHT_NORMAL),
+                (14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                (13.0, DWRITE_FONT_WEIGHT_NORMAL),
+                (11.0, DWRITE_FONT_WEIGHT_NORMAL),
+            ];
+            let mut fonts = Vec::new();
+            for (size, weight) in specs {
+                let f = dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                let sign = dw.CreateEllipsisTrimmingSign(&f)?;
+                f.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    },
+                    &sign,
+                )?;
+                fonts.push(f);
+            }
+            let mut icons = Vec::new();
+            for (d, _) in ICONS {
+                icons.push(path_geometry(&factory, d)?);
+            }
+            let stroke = factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                },
+                None,
+            )?;
+            Ok(Self {
+                factory,
+                dw,
+                fonts,
+                icons,
+                stroke,
+                rt: None,
+                gpu: std::env::var_os("GLANCE_GPU").is_some(),
+            })
+        }
+    }
+
+    fn measure(&self, f: Font, s: &str) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            if let Ok(l) =
+                self.dw
+                    .CreateTextLayout(&wide(s), &self.fonts[f as usize], 10000.0, 100.0)
+            {
+                let _ = l.GetMetrics(&mut m);
+            }
+        }
+        m.widthIncludingTrailingWhitespace
+    }
+
+    fn target(&mut self, hwnd: HWND, size: D2D_SIZE_U, dpi: f32) -> Result<()> {
+        unsafe {
+            if let Some((rt, _)) = &self.rt {
+                rt.SetDpi(dpi, dpi);
+                if rt.GetPixelSize() != size {
+                    rt.Resize(&size)?;
+                }
+                return Ok(());
+            }
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: if self.gpu {
+                    D2D1_RENDER_TARGET_TYPE_DEFAULT
+                } else {
+                    D2D1_RENDER_TARGET_TYPE_SOFTWARE
+                },
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: size,
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            };
+            let rt = self.factory.CreateHwndRenderTarget(&props, &hprops)?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = rt.CreateSolidColorBrush(&d2d_color(TEXT), None)?;
+            self.rt = Some((rt, brush));
+            Ok(())
+        }
+    }
+
+    pub fn draw(&mut self, hwnd: HWND, panel: &Panel, size: D2D_SIZE_U, dpi: f32) -> Result<()> {
+        self.target(hwnd, size, dpi)?;
+        let Some((rt, brush)) = &self.rt else {
+            return Ok(());
+        };
+        let r = unsafe { self.paint(rt, brush, panel) };
+        if r.is_err() {
+            self.rt = None;
+        }
+        r
+    }
+
+    unsafe fn paint(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        panel: &Panel,
+    ) -> Result<()> {
+        rt.BeginDraw();
+        rt.SetTransform(&Matrix3x2::identity());
+        rt.Clear(Some(&d2d_color(TINT)));
+        for p in &panel.prims {
+            match p {
+                Prim::Fill(r, rad, c) => {
+                    brush.SetColor(&d2d_color(*c));
+                    if *rad > 0.0 {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: *r,
+                                radiusX: *rad,
+                                radiusY: *rad,
+                            },
+                            brush,
+                        );
+                    } else {
+                        rt.FillRectangle(r, brush);
+                    }
+                }
+                Prim::Text {
+                    r,
+                    s,
+                    f,
+                    c,
+                    right,
+                    strike,
+                } => {
+                    brush.SetColor(&d2d_color(*c));
+                    let fmt = &self.fonts[*f as usize];
+                    fmt.SetTextAlignment(if *right {
+                        DWRITE_TEXT_ALIGNMENT_TRAILING
+                    } else {
+                        DWRITE_TEXT_ALIGNMENT_LEADING
+                    })?;
+                    let text = wide(s);
+                    if *strike {
+                        let l = self.dw.CreateTextLayout(
+                            &text,
+                            fmt,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                        )?;
+                        l.SetStrikethrough(
+                            true,
+                            DWRITE_TEXT_RANGE {
+                                startPosition: 0,
+                                length: text.len() as u32,
+                            },
+                        )?;
+                        rt.DrawTextLayout(
+                            Vector2 {
+                                X: r.left,
+                                Y: r.top,
+                            },
+                            &l,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    } else {
+                        rt.DrawText(
+                            &text,
+                            fmt,
+                            r,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+                Prim::Icon(ic, x, y, c) => {
+                    brush.SetColor(&d2d_color(*c));
+                    rt.SetTransform(&Matrix3x2::translation(*x, *y));
+                    rt.DrawGeometry(
+                        &self.icons[*ic as usize],
+                        brush,
+                        ICONS[*ic as usize].1,
+                        &self.stroke,
+                    );
+                    rt.SetTransform(&Matrix3x2::identity());
+                }
+                Prim::Circle(cx, cy, rad, fill, stroke) => {
+                    let e = D2D1_ELLIPSE {
+                        point: Vector2 { X: *cx, Y: *cy },
+                        radiusX: *rad,
+                        radiusY: *rad,
+                    };
+                    if let Some(c) = fill {
+                        brush.SetColor(&d2d_color(*c));
+                        rt.FillEllipse(&e, brush);
+                    }
+                    if let Some(c) = stroke {
+                        brush.SetColor(&d2d_color(*c));
+                        rt.DrawEllipse(&e, brush, 1.5, None);
+                    }
+                }
+                Prim::Line(x0, x1, y, c) => {
+                    brush.SetColor(&d2d_color(*c));
+                    rt.FillRectangle(&rect(*x0, *y, *x1, *y + 1.0), brush);
+                }
+                Prim::Clip(on) => {
+                    if *on {
+                        rt.PushAxisAlignedClip(
+                            &rect(0.0, HEAD_H, WIDTH, panel.height),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    } else {
+                        rt.PopAxisAlignedClip();
+                    }
+                }
+            }
+        }
+        rt.EndDraw(None, None)
+    }
+}
+
+unsafe fn path_geometry(factory: &ID2D1Factory, d: &str) -> Result<ID2D1PathGeometry> {
+    let geo = factory.CreatePathGeometry()?;
+    let sink = geo.Open()?;
+    let s = d.as_bytes();
+    let mut i = 0;
+    let skip = |i: &mut usize| {
+        while *i < s.len() && (s[*i] == b' ' || s[*i] == b',') {
+            *i += 1;
+        }
+    };
+    let num = |i: &mut usize| -> f32 {
+        skip(i);
+        let start = *i;
+        if *i < s.len() && (s[*i] == b'-' || s[*i] == b'+') {
+            *i += 1;
+        }
+        let mut dot = false;
+        while *i < s.len() && (s[*i].is_ascii_digit() || (s[*i] == b'.' && !dot)) {
+            dot |= s[*i] == b'.';
+            *i += 1;
+        }
+        d[start..*i].parse().unwrap_or(0.0)
+    };
+    let flag = |i: &mut usize| -> bool {
+        skip(i);
+        *i += 1;
+        s[*i - 1] == b'1'
+    };
+    let (mut cx, mut cy, mut sx, mut sy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut open = false;
+    let mut cmd = b'M';
+    loop {
+        skip(&mut i);
+        if i >= s.len() {
+            break;
+        }
+        if s[i].is_ascii_alphabetic() {
+            cmd = s[i];
+            i += 1;
+        }
+        let rel = cmd.is_ascii_lowercase();
+        let (ox, oy) = if rel { (cx, cy) } else { (0.0, 0.0) };
+        match cmd.to_ascii_uppercase() {
+            b'M' => {
+                if open {
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                cx = ox + num(&mut i);
+                cy = oy + num(&mut i);
+                (sx, sy) = (cx, cy);
+                sink.BeginFigure(Vector2 { X: cx, Y: cy }, D2D1_FIGURE_BEGIN_HOLLOW);
+                open = true;
+                cmd = if rel { b'l' } else { b'L' };
+            }
+            b'L' => {
+                cx = ox + num(&mut i);
+                cy = oy + num(&mut i);
+                sink.AddLine(Vector2 { X: cx, Y: cy });
+            }
+            b'H' => {
+                cx = ox + num(&mut i);
+                sink.AddLine(Vector2 { X: cx, Y: cy });
+            }
+            b'V' => {
+                cy = oy + num(&mut i);
+                sink.AddLine(Vector2 { X: cx, Y: cy });
+            }
+            b'A' => {
+                let (rx, ry, rot) = (num(&mut i), num(&mut i), num(&mut i));
+                let (large, sweep) = (flag(&mut i), flag(&mut i));
+                cx = ox + num(&mut i);
+                cy = oy + num(&mut i);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: Vector2 { X: cx, Y: cy },
+                    size: D2D_SIZE_F {
+                        width: rx,
+                        height: ry,
+                    },
+                    rotationAngle: rot,
+                    sweepDirection: if sweep {
+                        D2D1_SWEEP_DIRECTION_CLOCKWISE
+                    } else {
+                        D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                    },
+                    arcSize: if large {
+                        D2D1_ARC_SIZE_LARGE
+                    } else {
+                        D2D1_ARC_SIZE_SMALL
+                    },
+                });
+            }
+            b'Z' => {
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                open = false;
+                (cx, cy) = (sx, sy);
+            }
+            _ => break,
+        }
+    }
+    if open {
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+    sink.Close()?;
+    Ok(geo)
+}
+
+#[derive(Default)]
+pub struct Panel {
+    pub store: Store,
+    pub today: i32,
+    pub now: u32,
+    pub day: i32,
+    pub mouse: Option<(f32, f32)>,
+    pub input: String,
+    pub focus: bool,
+    pub scroll: f32,
+    pub fading: Vec<(i32, usize)>,
+    pub height: f32,
+    pub limit: Option<f32>,
+    content_h: f32,
+    prims: Vec<Prim>,
+    hits: Vec<(D2D_RECT_F, Hit, bool)>,
+    in_content: bool,
+}
+
+fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+impl Panel {
+    pub fn hits_at(&self, pos: Option<(f32, f32)>) -> Vec<Hit> {
+        let Some((x, y)) = pos else {
+            return Vec::new();
+        };
+        self.hits
+            .iter()
+            .filter(|(r, _, content)| inside(r, x, y) && (!content || y >= HEAD_H))
+            .map(|(_, h, _)| *h)
+            .collect()
+    }
+
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_h - (self.max_h() - HEAD_H)).max(0.0)
+    }
+
+    pub fn max_h(&self) -> f32 {
+        self.limit.unwrap_or(MAX_H).clamp(HEAD_H * 3.0, MAX_H)
+    }
+
+    fn hov(&self, r: &D2D_RECT_F) -> bool {
+        self.mouse
+            .is_some_and(|(x, y)| inside(r, x, y) && (!self.in_content || y >= HEAD_H))
+    }
+
+    fn hit(&mut self, r: D2D_RECT_F, h: Hit) {
+        self.hits.push((r, h, self.in_content));
+    }
+
+    fn text(&mut self, r: D2D_RECT_F, s: impl Into<String>, f: Font, c: Color) {
+        self.prims.push(Prim::Text {
+            r,
+            s: s.into(),
+            f,
+            c,
+            right: false,
+            strike: false,
+        });
+    }
+
+    fn text_right(&mut self, r: D2D_RECT_F, s: impl Into<String>, f: Font, c: Color) {
+        self.prims.push(Prim::Text {
+            r,
+            s: s.into(),
+            f,
+            c,
+            right: true,
+            strike: false,
+        });
+    }
+
+    fn icon_button(&mut self, r: D2D_RECT_F, ic: Ic, size: f32, h: Hit, idle: Color, bg: Color) {
+        let on = self.hov(&r);
+        if on {
+            self.prims.push(Prim::Fill(r, 4.0, bg));
+        }
+        let x = (r.left + r.right - size) / 2.0;
+        let y = (r.top + r.bottom - size) / 2.0;
+        self.prims
+            .push(Prim::Icon(ic, x, y, if on { TEXT } else { idle }));
+        self.hit(r, h);
+    }
+
+    fn section(&mut self, y: &mut f32, title: &str, first: bool) {
+        if !first {
+            *y += 8.0;
+            self.prims.push(Prim::Line(0.0, WIDTH, *y, STROKE));
+        }
+        *y += 8.0;
+        self.text(
+            rect(16.0, *y + 2.0, RIGHT, *y + 18.0),
+            title,
+            Font::Sec,
+            TEXT3,
+        );
+        *y += 22.0;
+    }
+
+    fn empty(&mut self, y: &mut f32, s: &str) {
+        self.text(rect(16.0, *y + 6.0, RIGHT, *y + 24.0), s, Font::Sub, TEXT3);
+        *y += 30.0;
+    }
+
+    fn now_line(&mut self, gfx: &Gfx, y: &mut f32) {
+        let cy = *y + 8.5;
+        self.prims
+            .push(Prim::Circle(19.5, cy, 3.5, Some(rgb(NOW, 1.0)), None));
+        let s = hm(self.now);
+        let w = gfx.measure(Font::Tiny, &s);
+        self.text(
+            rect(27.0, *y + 1.0, 27.0 + w + 1.0, *y + 16.0),
+            s,
+            Font::Tiny,
+            rgb(NOW, 1.0),
+        );
+        self.prims
+            .push(Prim::Line(27.0 + w + 8.0, RIGHT, cy - 0.5, rgb(NOW, 0.8)));
+        *y += 17.0;
+    }
+
+    pub fn build(&mut self, gfx: &Gfx) {
+        self.prims.clear();
+        self.hits.clear();
+        self.in_content = false;
+        let is_today = self.day == self.today;
+
+        let tw = gfx.measure(Font::Small, "Today") + 16.0;
+        let today_r = rect(322.0 - tw, 10.0, 322.0, 38.0);
+        let prev_l = today_r.left - 28.0;
+        if is_today {
+            self.text(
+                rect(
+                    today_r.left + 8.0,
+                    today_r.top,
+                    today_r.right,
+                    today_r.bottom,
+                ),
+                "Today",
+                Font::Small,
+                TEXT4,
+            );
+        } else {
+            let on = self.hov(&today_r);
+            if on {
+                self.prims.push(Prim::Fill(today_r, 4.0, HOVER));
+            }
+            self.text(
+                rect(
+                    today_r.left + 8.0,
+                    today_r.top,
+                    today_r.right,
+                    today_r.bottom,
+                ),
+                "Today",
+                Font::Small,
+                if on { TEXT } else { TEXT2 },
+            );
+            self.hit(today_r, Hit::Today);
+        }
+        self.text(
+            rect(16.0, 10.0, prev_l - 4.0, 38.0),
+            day_label(self.day),
+            Font::Day,
+            TEXT,
+        );
+        self.icon_button(
+            rect(prev_l, 10.0, today_r.left, 38.0),
+            Ic::Prev,
+            14.0,
+            Hit::Prev,
+            TEXT3,
+            HOVER,
+        );
+        self.icon_button(
+            rect(324.0, 10.0, 352.0, 38.0),
+            Ic::Next,
+            14.0,
+            Hit::Next,
+            TEXT3,
+            HOVER,
+        );
+
+        self.in_content = true;
+        self.prims.push(Prim::Clip(true));
+        let mut y = HEAD_H - self.scroll;
+        let day = self.day;
+        let day_data = self.store.days.remove(&day).unwrap_or_default();
+
+        self.section(&mut y, "Calendar", true);
+        if let Some(note) = self.store.cal_note(day).map(str::to_string) {
+            self.empty(&mut y, &note);
+        } else if day_data.events.is_empty() {
+            self.empty(&mut y, "No events.");
+        } else {
+            let next_meet = if is_today {
+                day_data
+                    .events
+                    .iter()
+                    .position(|e| e.end > self.now && e.meet.is_some())
+            } else {
+                None
+            };
+            let mut line_done = !is_today;
+            for (i, e) in day_data.events.iter().enumerate() {
+                if !line_done && e.start > self.now {
+                    self.now_line(gfx, &mut y);
+                    line_done = true;
+                }
+                let past = day < self.today || (is_today && e.end <= self.now);
+                let row = rect(4.0, y, 356.0, y + 32.0);
+                if self.hov(&row) {
+                    self.prims.push(Prim::Fill(row, 4.0, HOVER));
+                }
+                self.hit(row, Hit::Event(i));
+                self.text(
+                    rect(16.0, y, 66.0, y + 32.0),
+                    if e.all_day {
+                        "All day".to_string()
+                    } else {
+                        hm(e.start)
+                    },
+                    Font::Small,
+                    if past { TEXT4 } else { TEXT2 },
+                );
+                self.prims.push(Prim::Fill(
+                    rect(66.0, y + 7.0, 69.0, y + 25.0),
+                    1.5,
+                    rgb(e.color, if past { 0.35 } else { 1.0 }),
+                ));
+                let dur = if e.all_day {
+                    String::new()
+                } else {
+                    duration(e.start, e.end)
+                };
+                let mut right = RIGHT - gfx.measure(Font::Small, &dur);
+                self.text_right(
+                    rect(right - 4.0, y, RIGHT, y + 32.0),
+                    dur,
+                    Font::Small,
+                    if past { TEXT4 } else { TEXT3 },
+                );
+                if Some(i) == next_meet {
+                    let wj = gfx.measure(Font::SmallBold, "Join");
+                    let tx = right - 10.0 - wj;
+                    let jr = rect(tx - 6.0, y + 6.0, tx + wj + 6.0, y + 26.0);
+                    let on = self.hov(&jr);
+                    if on {
+                        self.prims.push(Prim::Fill(jr, 3.0, PRESS));
+                    }
+                    self.text(
+                        rect(tx, y, tx + wj + 2.0, y + 32.0),
+                        "Join",
+                        Font::SmallBold,
+                        if on { TEXT } else { TEXT2 },
+                    );
+                    self.hit(jr, Hit::Join(i));
+                    right = tx - 6.0;
+                }
+                self.text(
+                    rect(79.0, y, right - 10.0, y + 32.0),
+                    e.title.clone(),
+                    Font::Body,
+                    if past { TEXT4 } else { TEXT },
+                );
+                y += 32.0;
+            }
+            if !line_done {
+                self.now_line(gfx, &mut y);
+            }
+        }
+
+        self.section(&mut y, "Tasks", false);
+        let task_note = self.store.task_note().map(str::to_string);
+        let mut shown = 0;
+        for (i, t) in day_data.tasks.iter().enumerate() {
+            if task_note.is_some() {
+                break;
+            }
+            if is_today && t.done && !self.fading.contains(&(day, i)) {
+                continue;
+            }
+            shown += 1;
+            let row = rect(4.0, y, 356.0, y + 32.0);
+            if self.hov(&row) {
+                self.prims.push(Prim::Fill(row, 4.0, HOVER));
+            }
+            self.hit(row, Hit::Task(i));
+            let check = rect(14.0, y + 5.0, 36.0, y + 27.0);
+            let a = if t.done { 0.5 } else { 1.0 };
+            let fill = if t.done {
+                Some(priority_color(t.priority, 0.5))
+            } else if t.priority < 4 {
+                Some(priority_color(t.priority, 0.1))
+            } else {
+                None
+            };
+            self.prims.push(Prim::Circle(
+                25.0,
+                y + 16.0,
+                8.25,
+                fill,
+                Some(priority_color(t.priority, a)),
+            ));
+            if t.done {
+                self.prims
+                    .push(Prim::Icon(Ic::Check, 20.0, y + 11.0, rgb(0x1c1c1c, 1.0)));
+            } else if self.hov(&check) {
+                self.prims.push(Prim::Icon(
+                    Ic::Check,
+                    20.0,
+                    y + 11.0,
+                    priority_color(t.priority, 0.7),
+                ));
+            }
+            self.hit(check, Hit::Check(i));
+            let mut right = RIGHT;
+            if let (Some(late), false) = (&t.late, t.done) {
+                right -= gfx.measure(Font::Small, late);
+                self.text_right(
+                    rect(right - 4.0, y, RIGHT, y + 32.0),
+                    late.clone(),
+                    Font::Small,
+                    rgb(NOW, 1.0),
+                );
+            }
+            self.prims.push(Prim::Text {
+                r: rect(44.0, y, right - 10.0, y + 32.0),
+                s: t.title.clone(),
+                f: Font::Body,
+                c: if t.done { TEXT3 } else { TEXT },
+                right: false,
+                strike: t.done,
+            });
+            y += 32.0;
+        }
+        if let Some(note) = &task_note {
+            self.empty(&mut y, note);
+        } else if shown == 0 {
+            self.empty(
+                &mut y,
+                if is_today {
+                    "All done for today."
+                } else {
+                    "No tasks."
+                },
+            );
+        }
+        let show_add = task_note.is_none() || task_note.as_deref() == Some("Loading.");
+        y += 2.0;
+        let add = rect(4.0, y, 356.0, y + 32.0);
+        if show_add {
+            if self.focus {
+                self.prims.push(Prim::Fill(add, 4.0, rgb(0x1e1e1e, 0.7)));
+                self.prims.push(Prim::Fill(
+                    rect(4.0, y + 30.0, 356.0, y + 32.0),
+                    0.0,
+                    rgb(ACCENT, 1.0),
+                ));
+            } else if self.hov(&add) {
+                self.prims.push(Prim::Fill(add, 4.0, HOVER));
+            }
+            self.prims.push(Prim::Icon(Ic::Plus, 18.0, y + 9.0, TEXT3));
+            let avail = RIGHT - 44.0;
+            if self.input.is_empty() {
+                let ph = if is_today {
+                    "Add task".to_string()
+                } else {
+                    format!("Add task for {}", weekday(day))
+                };
+                self.text(rect(44.0, y, RIGHT, y + 32.0), ph, Font::Body, TEXT3);
+            } else {
+                let mut shown = self.input.as_str();
+                while gfx.measure(Font::Body, shown) > avail - 2.0 && !shown.is_empty() {
+                    let mut chars = shown.chars();
+                    chars.next();
+                    shown = chars.as_str();
+                }
+                self.text(
+                    rect(44.0, y, RIGHT + 8.0, y + 32.0),
+                    shown.to_string(),
+                    Font::Body,
+                    TEXT,
+                );
+            }
+            if self.focus {
+                let tail: String = {
+                    let mut s = self.input.as_str();
+                    while gfx.measure(Font::Body, s) > avail - 2.0 && !s.is_empty() {
+                        let mut c = s.chars();
+                        c.next();
+                        s = c.as_str();
+                    }
+                    s.to_string()
+                };
+                let cx = 44.0 + gfx.measure(Font::Body, &tail);
+                self.prims
+                    .push(Prim::Fill(rect(cx, y + 7.0, cx + 1.0, y + 25.0), 0.0, TEXT));
+            }
+            self.hit(add, Hit::Add);
+            y += 32.0;
+        }
+        self.store.days.insert(day, day_data);
+
+        self.section(&mut y, "To reply", false);
+        if let Some(note) = self.store.mail_note().map(str::to_string) {
+            self.empty(&mut y, &note);
+        } else if self.store.mails.is_empty() {
+            self.empty(&mut y, "Nothing to reply to.");
+        }
+        let mails = std::mem::take(&mut self.store.mails);
+        for (i, m) in mails.iter().enumerate() {
+            let row = rect(4.0, y, 356.0, y + 50.0);
+            let on = self.hov(&row);
+            if on {
+                self.prims.push(Prim::Fill(row, 4.0, HOVER));
+            }
+            self.hit(row, Hit::Mail(i));
+            self.text(
+                rect(16.0, y + 6.0, RIGHT - 96.0, y + 26.0),
+                m.from.clone(),
+                if m.unread { Font::BodyBold } else { Font::Body },
+                if m.unread { TEXT } else { TEXT2 },
+            );
+            self.text(
+                rect(16.0, y + 26.0, RIGHT, y + 44.0),
+                m.subject.clone(),
+                Font::Sub,
+                if m.unread { TEXT2 } else { TEXT3 },
+            );
+            if on {
+                let acts = [
+                    (260.0, Ic::Reply, Hit::Reply(i)),
+                    (290.0, Ic::Archive, Hit::Archive(i)),
+                    (320.0, Ic::Open, Hit::Open(i)),
+                ];
+                for (x, ic, h) in acts {
+                    self.icon_button(
+                        rect(x, y + 5.0, x + 28.0, y + 31.0),
+                        ic,
+                        16.0,
+                        h,
+                        TEXT2,
+                        PRESS,
+                    );
+                }
+            }
+            y += 50.0;
+        }
+        self.store.mails = mails;
+        y += 8.0;
+        self.prims.push(Prim::Clip(false));
+        self.content_h = y + self.scroll - HEAD_H;
+        self.height = (HEAD_H + self.content_h).min(self.max_h()).ceil();
+    }
+}

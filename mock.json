@@ -1,0 +1,44 @@
+{
+  "days": {
+    "-1": {
+      "events": [
+        { "start": "10:00", "end": "11:00", "title": "Weekly planning", "color": "peacock" },
+        { "start": "13:00", "end": "14:00", "title": "Lunch with Sam", "color": "banana" },
+        { "start": "17:00", "end": "18:00", "title": "Design review", "color": "grape" }
+      ],
+      "tasks": [
+        { "title": "Send the November invoice", "priority": 2, "done": true },
+        { "title": "Book the meeting room", "priority": 3, "done": true }
+      ]
+    },
+    "0": {
+      "events": [
+        { "start": "9:00", "end": "10:30", "title": "Focus time", "color": "lavender" },
+        { "start": "11:00", "end": "11:15", "title": "Team standup", "color": "peacock", "meet": "https://meet.google.com/abc-defg-hij" },
+        { "start": "15:00", "end": "16:00", "title": "Customer call", "color": "flamingo", "meet": "https://meet.google.com/klm-nopq-rst" },
+        { "start": "19:00", "end": "20:00", "title": "Running", "color": "sage" }
+      ],
+      "tasks": [
+        { "title": "Reply to Alex about the proposal", "priority": 1, "late": "Yesterday" },
+        { "title": "Review the release notes", "priority": 2 },
+        { "title": "Pay the electricity bill", "priority": 2 },
+        { "title": "Water the plants", "priority": 3 }
+      ]
+    },
+    "1": {
+      "events": [
+        { "start": "9:00", "end": "9:30", "title": "1:1 with Jordan", "color": "peacock", "meet": "https://meet.google.com/uvw-xyza-bcd" },
+        { "start": "12:00", "end": "13:00", "title": "Dentist", "color": "tomato" },
+        { "start": "16:00", "end": "16:45", "title": "Sprint demo", "color": "flamingo" }
+      ],
+      "tasks": [
+        { "title": "Call the bank", "priority": 3 },
+        { "title": "Renew the passport", "priority": 2 }
+      ]
+    }
+  },
+  "mails": [
+    { "from": "Alex Rivera", "subject": "Proposal, final version" },
+    { "from": "Jordan Lee", "subject": "Notes from today's sync" }
+  ]
+}

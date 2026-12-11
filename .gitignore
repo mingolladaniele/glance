@@ -1,0 +1,7 @@
+target/
+# Local settings, secrets and caches (they live in %APPDATA%\Glance, never in the repo)
+config.toml
+*.token
+cache.bin
+glance.log
+!.cargo/config.toml
