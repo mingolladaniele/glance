@@ -7,6 +7,7 @@ To see my day I kept Todoist, Google Calendar and Gmail open in three Chrome tab
 Glance shows today's events, tasks and mails to reply to in one small panel next to the Windows 11 tray icon. No browser. Measured on the installed release exe with real accounts: 0.6 to 2.2 MB private working set at rest, 6 to 7 MB with the panel open.
 
 <p align="center"><img src="docs/panel.png" width="450" alt="Glance panel with sample data"></p>
+<p align="center"><img src="docs/demo.gif" width="450" alt="Glance panel: complete a task, add one, change day"></p>
 
 ## Use
 
@@ -49,3 +50,5 @@ cargo test
 In Testing mode Google expires the sign-in after 7 days and the panel asks you to reconnect. Publishing the app in Audience avoids that.
 
 Privacy: read-only Google scopes (`calendar.readonly`, `gmail.readonly`), OAuth with PKCE on a loopback port, refresh token and data cache encrypted with DPAPI in `%APPDATA%\Glance`. Archive in Glance only hides a mail locally.
+
+License: MIT

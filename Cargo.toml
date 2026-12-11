@@ -3,6 +3,7 @@ name = "glance"
 version = "1.0.0"
 edition = "2021"
 description = "A minimal Windows 11 tray panel for today"
+license = "MIT"
 
 [dependencies]
 native-tls = "0.2"
