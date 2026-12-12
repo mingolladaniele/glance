@@ -14,7 +14,16 @@ const APPROVED_KEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const VALUE: PCWSTR = w!("Glance");
 
+pub fn dev() -> bool {
+    std::env::var_os("GLANCE_DIR").is_some_and(|d| !d.is_empty())
+}
+
 pub fn app_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("GLANCE_DIR").filter(|d| !d.is_empty()) {
+        let dir = PathBuf::from(d);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let dir = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -120,7 +129,7 @@ pub fn set_autostart(on: bool) {
 }
 
 pub fn init_autostart() {
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || dev() {
         return;
     }
     let marker = app_dir().join("autostart.init");

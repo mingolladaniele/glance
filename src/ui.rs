@@ -19,28 +19,31 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::data::{day_label, duration, hm, weekday, Store};
 
+pub type Rf = D2D_RECT_F;
+
 pub const WIDTH: f32 = 360.0;
 pub const MAX_H: f32 = 640.0;
 pub const HEAD_H: f32 = 42.0;
 const RIGHT: f32 = 344.0;
 
-type Color = [f32; 4];
+pub type Color = [f32; 4];
 
-const fn white(a: f32) -> Color {
+pub const fn white(a: f32) -> Color {
     [1.0, 1.0, 1.0, a]
 }
 
-fn rgb(hex: u32, a: f32) -> Color {
+pub fn rgb(hex: u32, a: f32) -> Color {
     [
         ((hex >> 16) & 0xff) as f32 / 255.0,
         ((hex >> 8) & 0xff) as f32 / 255.0,
@@ -49,16 +52,16 @@ fn rgb(hex: u32, a: f32) -> Color {
     ]
 }
 
-const TEXT: Color = white(1.0);
-const TEXT2: Color = white(0.79);
-const TEXT3: Color = white(0.54);
-const TEXT4: Color = white(0.36);
-const STROKE: Color = white(0.08);
-const HOVER: Color = white(0.07);
-const PRESS: Color = white(0.10);
+pub const TEXT: Color = white(1.0);
+pub const TEXT2: Color = white(0.79);
+pub const TEXT3: Color = white(0.54);
+pub const TEXT4: Color = white(0.36);
+pub const STROKE: Color = white(0.08);
+pub const HOVER: Color = white(0.07);
+pub const PRESS: Color = white(0.10);
 const TINT: Color = [0.11, 0.11, 0.115, 0.55];
-const NOW: u32 = 0xff8a80;
-const ACCENT: u32 = 0x60cdff;
+pub const NOW: u32 = 0xff8a80;
+pub const ACCENT: u32 = 0x60cdff;
 
 fn priority_color(p: u8, a: f32) -> Color {
     match p {
@@ -79,6 +82,7 @@ pub enum Hit {
     Task(usize),
     Check(usize),
     Add,
+    AddEvent,
     Mail(usize),
     Reply(usize),
     Archive(usize),
@@ -86,7 +90,7 @@ pub enum Hit {
 }
 
 #[derive(Clone, Copy)]
-enum Font {
+pub enum Font {
     Day,
     Sec,
     Small,
@@ -98,7 +102,7 @@ enum Font {
 }
 
 #[derive(Clone, Copy)]
-enum Ic {
+pub enum Ic {
     Prev,
     Next,
     Plus,
@@ -106,9 +110,11 @@ enum Ic {
     Reply,
     Archive,
     Open,
+    Down,
+    Tick,
 }
 
-const ICONS: [(&str, f32); 7] = [
+const ICONS: [(&str, f32); 9] = [
     ("M8.5 3L4.5 7l4 4", 1.4),
     ("M5.5 3l4 4-4 4", 1.4),
     ("M7 2v10M2 7h10", 1.5),
@@ -116,10 +122,14 @@ const ICONS: [(&str, f32); 7] = [
     ("M6 4L2.5 7.5 6 11M2.5 7.5h7a4 4 0 014 4V13", 1.4),
     ("M3 2.75h10a1 1 0 011 1v1a1 1 0 01-1 1H3a1 1 0 01-1-1v-1a1 1 0 011-1zM3 5.75v6.5a1 1 0 001 1h8a1 1 0 001-1v-6.5M6.5 8.5h3", 1.4),
     ("M9 2.5h4.5V7M13.5 2.5L7.5 8.5M11.5 9.5v3a1 1 0 01-1 1h-7a1 1 0 01-1-1v-7a1 1 0 011-1h3", 1.4),
+    ("M3 5.5l4 4 4-4", 1.3),
+    ("M2.5 7.2l3 3 6-6.4", 1.3),
 ];
 
-enum Prim {
+pub enum Prim {
     Fill(D2D_RECT_F, f32, Color),
+    Stroke(D2D_RECT_F, f32, Color),
+    Para(D2D_RECT_F, String, Font, Color),
     Text {
         r: D2D_RECT_F,
         s: String,
@@ -134,7 +144,7 @@ enum Prim {
     Clip(bool),
 }
 
-fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F {
         left: l,
         top: t,
@@ -164,6 +174,7 @@ pub struct Gfx {
     stroke: ID2D1StrokeStyle,
     rt: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
     gpu: bool,
+    pub tint: Color,
 }
 
 impl Gfx {
@@ -229,11 +240,57 @@ impl Gfx {
                 stroke,
                 rt: None,
                 gpu: std::env::var_os("GLANCE_GPU").is_some(),
+                tint: TINT,
             })
         }
     }
 
-    fn measure(&self, f: Font, s: &str) -> f32 {
+    fn wrapped(
+        &self,
+        f: Font,
+        s: &str,
+        width: f32,
+    ) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+        unsafe {
+            let l = self
+                .dw
+                .CreateTextLayout(&wide(s), &self.fonts[f as usize], width, 10000.0)
+                .ok()?;
+            let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            Some(l)
+        }
+    }
+
+    pub fn para_height(&self, f: Font, s: &str, width: f32) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if let Some(l) = self.wrapped(f, if s.is_empty() { " " } else { s }, width) {
+            unsafe {
+                let _ = l.GetMetrics(&mut m);
+            }
+        }
+        m.height
+    }
+
+    pub fn para_end(&self, f: Font, s: &str, width: f32) -> (f32, f32, f32) {
+        let mut out = (0.0, 0.0, 0.0);
+        if let Some(l) = self.wrapped(f, s, width) {
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            let n = wide(s).len() as u32;
+            unsafe {
+                if l.HitTestTextPosition(n, false, &mut x, &mut y, &mut m)
+                    .is_ok()
+                {
+                    out = (x, y, m.height);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn measure(&self, f: Font, s: &str) -> f32 {
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
             if let Ok(l) =
@@ -283,12 +340,19 @@ impl Gfx {
         }
     }
 
-    pub fn draw(&mut self, hwnd: HWND, panel: &Panel, size: D2D_SIZE_U, dpi: f32) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        hwnd: HWND,
+        prims: &[Prim],
+        clip: D2D_RECT_F,
+        size: D2D_SIZE_U,
+        dpi: f32,
+    ) -> Result<()> {
         self.target(hwnd, size, dpi)?;
         let Some((rt, brush)) = &self.rt else {
             return Ok(());
         };
-        let r = unsafe { self.paint(rt, brush, panel) };
+        let r = unsafe { self.paint(rt, brush, prims, clip) };
         if r.is_err() {
             self.rt = None;
         }
@@ -299,13 +363,42 @@ impl Gfx {
         &self,
         rt: &ID2D1HwndRenderTarget,
         brush: &ID2D1SolidColorBrush,
-        panel: &Panel,
+        prims: &[Prim],
+        clip: D2D_RECT_F,
     ) -> Result<()> {
         rt.BeginDraw();
         rt.SetTransform(&Matrix3x2::identity());
-        rt.Clear(Some(&d2d_color(TINT)));
-        for p in &panel.prims {
+        rt.Clear(Some(&d2d_color(self.tint)));
+        for p in prims {
             match p {
+                Prim::Stroke(r, rad, c) => {
+                    brush.SetColor(&d2d_color(*c));
+                    let r = rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5);
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: r,
+                            radiusX: *rad,
+                            radiusY: *rad,
+                        },
+                        brush,
+                        1.0,
+                        None,
+                    );
+                }
+                Prim::Para(r, s, f, c) => {
+                    if let Some(l) = self.wrapped(*f, s, r.right - r.left) {
+                        brush.SetColor(&d2d_color(*c));
+                        rt.DrawTextLayout(
+                            Vector2 {
+                                X: r.left,
+                                Y: r.top,
+                            },
+                            &l,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                }
                 Prim::Fill(r, rad, c) => {
                     brush.SetColor(&d2d_color(*c));
                     if *rad > 0.0 {
@@ -403,10 +496,7 @@ impl Gfx {
                 }
                 Prim::Clip(on) => {
                     if *on {
-                        rt.PushAxisAlignedClip(
-                            &rect(0.0, HEAD_H, WIDTH, panel.height),
-                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        );
+                        rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     } else {
                         rt.PopAxisAlignedClip();
                     }
@@ -523,8 +613,15 @@ unsafe fn path_geometry(factory: &ID2D1Factory, d: &str) -> Result<ID2D1PathGeom
     Ok(geo)
 }
 
+#[derive(Clone, PartialEq, Debug)]
+pub enum Sel {
+    Add,
+    Event(i32, usize, Option<String>),
+}
+
 #[derive(Default)]
 pub struct Panel {
+    pub sel: Option<Sel>,
     pub store: Store,
     pub today: i32,
     pub now: u32,
@@ -536,6 +633,8 @@ pub struct Panel {
     pub fading: Vec<(i32, usize)>,
     pub height: f32,
     pub limit: Option<f32>,
+    pub event_rows: Vec<D2D_RECT_F>,
+    pub add_row: Option<D2D_RECT_F>,
     content_h: f32,
     prims: Vec<Prim>,
     hits: Vec<(D2D_RECT_F, Hit, bool)>,
@@ -547,6 +646,23 @@ fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 impl Panel {
+    pub fn scene(&self) -> (&[Prim], D2D_RECT_F) {
+        (&self.prims, rect(0.0, HEAD_H, WIDTH, self.height))
+    }
+
+    fn selected(&self, i: usize, id: Option<&str>) -> bool {
+        match &self.sel {
+            Some(Sel::Event(d, idx, sid)) => {
+                *d == self.day
+                    && match (sid.as_deref(), id) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => *idx == i,
+                    }
+            }
+            _ => false,
+        }
+    }
+
     pub fn hits_at(&self, pos: Option<(f32, f32)>) -> Vec<Hit> {
         let Some((x, y)) = pos else {
             return Vec::new();
@@ -649,6 +765,8 @@ impl Panel {
     pub fn build(&mut self, gfx: &Gfx) {
         self.prims.clear();
         self.hits.clear();
+        self.event_rows.clear();
+        self.add_row = None;
         self.in_content = false;
         let is_today = self.day == self.today;
 
@@ -736,10 +854,13 @@ impl Panel {
                 }
                 let past = day < self.today || (is_today && e.end <= self.now);
                 let row = rect(4.0, y, 356.0, y + 32.0);
-                if self.hov(&row) {
+                if self.selected(i, e.meta.as_ref().map(|m| m.id.as_str())) {
+                    self.prims.push(Prim::Fill(row, 4.0, PRESS));
+                } else if self.hov(&row) {
                     self.prims.push(Prim::Fill(row, 4.0, HOVER));
                 }
                 self.hit(row, Hit::Event(i));
+                self.event_rows.push(row);
                 self.text(
                     rect(16.0, y, 66.0, y + 32.0),
                     if e.all_day {
@@ -795,6 +916,24 @@ impl Panel {
             if !line_done {
                 self.now_line(gfx, &mut y);
             }
+        }
+        if self.store.cal_note(day).is_none() {
+            let add = rect(4.0, y, 356.0, y + 32.0);
+            if self.sel == Some(Sel::Add) {
+                self.prims.push(Prim::Fill(add, 4.0, PRESS));
+            } else if self.hov(&add) {
+                self.prims.push(Prim::Fill(add, 4.0, HOVER));
+            }
+            self.prims.push(Prim::Icon(Ic::Plus, 18.0, y + 9.0, TEXT3));
+            let ph = if is_today {
+                "Add event".to_string()
+            } else {
+                format!("Add event for {}", weekday(day))
+            };
+            self.text(rect(79.0, y, RIGHT, y + 32.0), ph, Font::Body, TEXT3);
+            self.hit(add, Hit::AddEvent);
+            self.add_row = Some(add);
+            y += 32.0;
         }
 
         self.section(&mut y, "Tasks", false);

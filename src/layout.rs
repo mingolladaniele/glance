@@ -118,6 +118,25 @@ pub fn popup_near_icon(
     (clamp_span(x, w, lo_x, hi_x), clamp_span(y, h, lo_y, hi_y))
 }
 
+/// Horizontal placement: flush against the panel's left edge, clamped inside the usable area
+/// (overlapping the panel when there is no room).
+pub fn left_of_panel(panel: Rect, usable: Rect, width: i32) -> i32 {
+    clamp_span(panel.left - width, width, usable.left, usable.right)
+}
+
+/// Vertical placement: centre the source row's vertical centre on the form's vertical
+/// centre, clamped inside the usable area with a `margin`; a form taller than the usable
+/// area is clamped to the usable top.
+pub fn centred_on_row(source: Rect, usable: Rect, height: i32, margin: i32) -> i32 {
+    let centre = (source.top + source.bottom) / 2;
+    let top = centre - height / 2;
+    if height > usable.height() {
+        usable.top
+    } else {
+        clamp_span(top, height, usable.top + margin, usable.bottom - margin)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +226,63 @@ mod tests {
         let work = r(0, 0, 1860, 1080);
         assert_eq!(usable_area(MON, work, Some(tb)), work);
         assert_eq!(edge_from_abe(2), Edge::Right);
+    }
+
+    #[test]
+    fn form_left_of_panel_sits_flush() {
+        let usable = r(0, 0, 1920, 1032);
+        let panel = r(1548, 380, 1908, 1020);
+        assert_eq!(left_of_panel(panel, usable, 340), 1208);
+    }
+
+    #[test]
+    fn form_left_of_panel_without_room_overlaps_the_panel_inside_the_area() {
+        let usable = r(48, 0, 1920, 1080);
+        let panel = r(60, 440, 420, 1068);
+        assert_eq!(left_of_panel(panel, usable, 340), 48);
+        let neg = r(-1920, 0, 0, 1040);
+        assert_eq!(left_of_panel(r(-372, 388, -12, 1028), neg, 340), -712);
+    }
+
+    #[test]
+    fn form_centres_the_source_row_when_there_is_room() {
+        let usable = r(0, 0, 1920, 1032);
+        let row = r(4, 500, 356, 532);
+        assert_eq!(centred_on_row(row, usable, 400, 8), 316);
+    }
+
+    #[test]
+    fn form_clamps_to_the_top_when_the_source_row_is_above_centre() {
+        let usable = r(0, 0, 1920, 1032);
+        let row = r(4, 42, 356, 74);
+        assert_eq!(centred_on_row(row, usable, 400, 8), 8);
+    }
+
+    #[test]
+    fn form_clamps_to_the_bottom_when_the_source_row_is_below_centre() {
+        let usable = r(0, 0, 1920, 1032);
+        let row = r(4, 980, 356, 1012);
+        assert_eq!(centred_on_row(row, usable, 400, 8), 624);
+    }
+
+    #[test]
+    fn form_taller_than_the_work_area_clamps_to_the_work_area_top() {
+        let usable = r(0, 0, 1920, 1032);
+        let row = r(4, 500, 356, 532);
+        assert_eq!(centred_on_row(row, usable, 1200, 8), 0);
+    }
+
+    #[test]
+    fn form_on_a_second_monitor_with_negative_coordinates() {
+        let usable = r(0, -1080, 1920, 0);
+        let row = r(4, -40, 356, -8);
+        assert_eq!(centred_on_row(row, usable, 400, 8), -408);
+    }
+
+    #[test]
+    fn form_in_a_tiny_work_area() {
+        let usable = r(100, 100, 200, 300);
+        let row = r(104, 150, 196, 182);
+        assert_eq!(centred_on_row(row, usable, 100, 8), 116);
     }
 }

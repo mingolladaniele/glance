@@ -77,6 +77,36 @@ pub struct Event {
     pub meet: Option<String>,
     pub link: Option<String>,
     pub all_day: bool,
+    pub meta: Option<EventMeta>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct EventMeta {
+    pub id: String,
+    pub cal: String,
+    #[serde(default)]
+    pub recurring: Option<String>,
+    #[serde(default)]
+    pub organizer: Option<String>,
+    #[serde(default)]
+    pub guests: usize,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tz: Option<String>,
+    pub from: (i32, u32),
+    pub to: (i32, u32),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CalInfo {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    pub writable: bool,
+    pub primary: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -89,6 +119,8 @@ pub struct LiveEvent {
     pub meet: Option<String>,
     pub link: Option<String>,
     pub all_day: bool,
+    #[serde(default)]
+    pub meta: Option<EventMeta>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -125,6 +157,8 @@ pub struct Snapshot {
     pub mails: Vec<LiveMail>,
     pub dismissed: Vec<String>,
     pub email: String,
+    #[serde(default)]
+    pub calendars: Vec<CalInfo>,
 }
 
 #[derive(Default)]
@@ -219,6 +253,7 @@ pub fn build_live(s: &Snapshot, today: i32) -> (HashMap<i32, Day>, Vec<Mail>) {
                 meet: e.meet.clone(),
                 link: e.link.clone(),
                 all_day: e.all_day,
+                meta: e.meta.clone(),
             });
         }
     }
@@ -270,6 +305,19 @@ impl Store {
 
     pub fn is_live(&self) -> bool {
         self.live.is_some()
+    }
+
+    pub fn calendars(&self) -> Vec<CalInfo> {
+        match &self.live {
+            Some(s) => s.calendars.clone(),
+            None => vec![CalInfo {
+                id: "sample".into(),
+                name: "Sample".into(),
+                color: 0x039be5,
+                writable: true,
+                primary: true,
+            }],
+        }
     }
 
     pub fn google_connected(&self) -> bool {
@@ -371,6 +419,7 @@ impl Store {
                     meet: e.meet.filter(|m| !m.is_empty()),
                     link: None,
                     all_day: false,
+                    meta: None,
                 })
                 .collect();
             events.sort_by_key(|e| e.start);
@@ -464,6 +513,38 @@ pub fn local_midnight_utc(day: i32) -> String {
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:00Z",
         utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute
+    )
+}
+
+pub fn local_offset(day: i32, minute: u32) -> i32 {
+    let local = systemtime(day, minute);
+    let mut utc = SYSTEMTIME::default();
+    if unsafe { TzSpecificLocalTimeToSystemTime(None, &local, &mut utc) }.is_err() {
+        return 0;
+    }
+    let u = days_from_civil(utc.wYear as i32, utc.wMonth as u32, utc.wDay as u32) as i64 * 1440
+        + utc.wHour as i64 * 60
+        + utc.wMinute as i64;
+    (day as i64 * 1440 + minute as i64 - u) as i32
+}
+
+pub fn ymd(day: i32) -> String {
+    let (y, m, d) = civil_from_days(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub fn rfc3339_local(day: i32, minute: u32, offset: i32) -> String {
+    let day = day + (minute / 1440) as i32;
+    let minute = minute % 1440;
+    let sign = if offset < 0 { '-' } else { '+' };
+    let o = offset.unsigned_abs();
+    format!(
+        "{}T{:02}:{:02}:00{sign}{:02}:{:02}",
+        ymd(day),
+        minute / 60,
+        minute % 60,
+        o / 60,
+        o % 60
     )
 }
 
@@ -593,6 +674,15 @@ mod tests {
     }
 
     #[test]
+    fn local_rfc3339() {
+        let d = days_from_civil(2026, 12, 11);
+        assert_eq!(rfc3339_local(d, 930, 60), "2026-12-11T15:30:00+01:00");
+        assert_eq!(rfc3339_local(d, 1440, 120), "2026-12-12T00:00:00+02:00");
+        assert_eq!(rfc3339_local(d, 75, -330), "2026-12-11T01:15:00-05:30");
+        assert_eq!(ymd(d), "2026-12-11");
+    }
+
+    #[test]
     fn late_labels() {
         let t = days_from_civil(2026, 12, 10);
         assert_eq!(late_label(t - 1, t), "Yesterday");
@@ -615,6 +705,7 @@ mod tests {
                     meet: None,
                     link: None,
                     all_day: false,
+                    meta: None,
                 },
                 LiveEvent {
                     day: t,
@@ -625,6 +716,7 @@ mod tests {
                     meet: None,
                     link: None,
                     all_day: true,
+                    meta: None,
                 },
             ],
             tasks_loaded: true,

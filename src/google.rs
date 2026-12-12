@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::data::{parse_date, parse_rfc3339, LiveEvent, LiveMail};
+use crate::data::{parse_date, parse_rfc3339, EventMeta, LiveEvent, LiveMail};
 use crate::net::{call, parse, Body, NetErr};
 use crate::secure::{b64url, pct, pct_decode, pkce_challenge, random};
 use crate::sys::log;
 
-pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/gmail.readonly";
+pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.readonly";
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const CAL: &str = "https://www.googleapis.com/calendar/v3";
@@ -289,8 +289,15 @@ struct CalList {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CalItem {
     id: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    summary_override: Option<String>,
+    #[serde(default)]
+    access_role: String,
     #[serde(default, rename = "backgroundColor")]
     background: String,
     #[serde(default)]
@@ -304,6 +311,9 @@ struct CalItem {
 pub struct Calendar {
     pub id: String,
     pub color: u32,
+    pub name: String,
+    pub writable: bool,
+    pub primary: bool,
 }
 
 pub fn parse_calendar_list(text: &str) -> Result<(Vec<Calendar>, Option<String>), NetErr> {
@@ -314,6 +324,12 @@ pub fn parse_calendar_list(text: &str) -> Result<(Vec<Calendar>, Option<String>)
         .filter(|c| (c.selected || c.primary) && !c.hidden)
         .map(|c| Calendar {
             color: calendar_color(&c.background),
+            name: c
+                .summary_override
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(c.summary),
+            writable: c.access_role == "owner" || c.access_role == "writer",
+            primary: c.primary,
             id: c.id,
         })
         .collect();
@@ -331,6 +347,11 @@ struct EventList {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct Ev {
+    id: Option<String>,
+    recurring_event_id: Option<String>,
+    organizer: Option<Person>,
+    guests_can_modify: bool,
+    recurrence: Vec<String>,
     status: Option<String>,
     summary: Option<String>,
     html_link: Option<String>,
@@ -352,6 +373,16 @@ struct Ev {
 struct EvTime {
     date: Option<String>,
     date_time: Option<String>,
+    time_zone: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Person {
+    email: Option<String>,
+    display_name: Option<String>,
+    #[serde(rename = "self")]
+    is_self: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -373,6 +404,8 @@ struct Attendee {
     #[serde(rename = "self")]
     is_self: bool,
     response_status: Option<String>,
+    organizer: bool,
+    resource: bool,
 }
 
 const MEETING_HOSTS: [&str; 4] = [
@@ -425,81 +458,272 @@ fn with_authuser(link: &str, email: &str) -> String {
     format!("{link}{sep}authuser={}", pct(email))
 }
 
+pub struct Ctx<'a> {
+    pub cal: &'a str,
+    pub cal_color: u32,
+    pub range: (i32, i32),
+    pub email: &'a str,
+    pub to_local: &'a dyn Fn(i64) -> (i32, u32),
+}
+
+pub fn strip_html(s: &str) -> String {
+    if !s.contains('<') && !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else {
+            rest = &rest[i..];
+            break;
+        };
+        let tag = rest[i + 1..i + j]
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        let block = ["br", "p", "div", "li"].iter().any(|t| tag.starts_with(t));
+        if block && !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+        .trim()
+        .to_string()
+}
+
+fn lock_owner(e: &Ev) -> (Option<String>, usize) {
+    let guests = e
+        .attendees
+        .iter()
+        .filter(|a| !a.organizer && !a.resource)
+        .count();
+    let Some(o) = &e.organizer else {
+        return (None, guests);
+    };
+    if o.is_self || e.guests_can_modify || e.attendees.is_empty() {
+        return (None, guests);
+    }
+    let name = o
+        .display_name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| o.email.clone())
+        .unwrap_or_else(|| "Someone else".into());
+    (Some(name), guests)
+}
+
+fn push_event(e: &Ev, ctx: &Ctx, seen: &mut HashSet<(String, i32, u32)>, out: &mut Vec<LiveEvent>) {
+    if e.status.as_deref() == Some("cancelled")
+        || e.event_type.as_deref() == Some("workingLocation")
+        || e.attendees
+            .iter()
+            .any(|a| a.is_self && a.response_status.as_deref() == Some("declined"))
+    {
+        return;
+    }
+    let title = e
+        .summary
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "(No title)".into());
+    let color = e
+        .color_id
+        .as_deref()
+        .and_then(event_color)
+        .unwrap_or(ctx.cal_color);
+    let meet = join_link(e);
+    let link = e.html_link.as_deref().map(|l| with_authuser(l, ctx.email));
+    let uid = e.ical_uid.clone().unwrap_or_default();
+    let (organizer, guests) = lock_owner(e);
+    let mut meta = EventMeta {
+        id: e.id.clone().unwrap_or_default(),
+        cal: ctx.cal.to_string(),
+        recurring: e.recurring_event_id.clone(),
+        organizer,
+        guests,
+        location: e.location.clone().unwrap_or_default(),
+        notes: e.description.as_deref().map(strip_html).unwrap_or_default(),
+        tz: e.start.time_zone.clone(),
+        from: (0, 0),
+        to: (0, 0),
+    };
+    let range = ctx.range;
+    let mut push = |day: i32, start: u32, end: u32, all_day: bool, meta: &EventMeta| {
+        if day < range.0 || day > range.1 {
+            return;
+        }
+        if !uid.is_empty() && !seen.insert((uid.clone(), day, start)) {
+            return;
+        }
+        out.push(LiveEvent {
+            day,
+            start,
+            end,
+            title: title.clone(),
+            color,
+            meet: meet.clone(),
+            link: link.clone(),
+            all_day,
+            meta: (!meta.id.is_empty()).then(|| meta.clone()),
+        });
+    };
+    if let (Some(s), Some(en)) = (&e.start.date_time, &e.end.date_time) {
+        let (Some(s), Some(en)) = (parse_rfc3339(s), parse_rfc3339(en)) else {
+            return;
+        };
+        let (sd, sm) = (ctx.to_local)(s);
+        let (raw_ed, raw_em) = (ctx.to_local)(en.max(s));
+        meta.from = (sd, sm);
+        meta.to = (raw_ed, raw_em);
+        let (mut ed, mut em) = (raw_ed, raw_em);
+        if em == 0 && ed > sd {
+            ed -= 1;
+            em = 1440;
+        }
+        for d in sd.max(range.0)..=ed.min(range.1) {
+            let start = if d == sd { sm } else { 0 };
+            let end = if d == ed { em } else { 1440 };
+            push(d, start, end, false, &meta);
+        }
+    } else if let (Some(s), Some(en)) = (&e.start.date, &e.end.date) {
+        let (Some(s), Some(en)) = (parse_date(s), parse_date(en)) else {
+            return;
+        };
+        meta.from = (s, 0);
+        meta.to = (en.max(s + 1), 0);
+        for d in s.max(range.0)..en.max(s + 1).min(range.1 + 1) {
+            push(d, 0, 1440, true, &meta);
+        }
+    }
+}
+
 pub fn parse_events(
     text: &str,
-    cal_color: u32,
-    range: (i32, i32),
-    email: &str,
-    to_local: &dyn Fn(i64) -> (i32, u32),
+    ctx: &Ctx,
     seen: &mut HashSet<(String, i32, u32)>,
     out: &mut Vec<LiveEvent>,
 ) -> Result<Option<String>, NetErr> {
     let l: EventList = parse(text)?;
     for e in &l.items {
-        if e.status.as_deref() == Some("cancelled")
-            || e.event_type.as_deref() == Some("workingLocation")
-            || e.attendees
-                .iter()
-                .any(|a| a.is_self && a.response_status.as_deref() == Some("declined"))
-        {
-            continue;
-        }
-        let title = e
-            .summary
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "(No title)".into());
-        let color = e
-            .color_id
-            .as_deref()
-            .and_then(event_color)
-            .unwrap_or(cal_color);
-        let meet = join_link(e);
-        let link = e.html_link.as_deref().map(|l| with_authuser(l, email));
-        let uid = e.ical_uid.clone().unwrap_or_default();
-        let mut push = |day: i32, start: u32, end: u32, all_day: bool| {
-            if day < range.0 || day > range.1 {
-                return;
-            }
-            if !uid.is_empty() && !seen.insert((uid.clone(), day, start)) {
-                return;
-            }
-            out.push(LiveEvent {
-                day,
-                start,
-                end,
-                title: title.clone(),
-                color,
-                meet: meet.clone(),
-                link: link.clone(),
-                all_day,
-            });
-        };
-        if let (Some(s), Some(en)) = (&e.start.date_time, &e.end.date_time) {
-            let (Some(s), Some(en)) = (parse_rfc3339(s), parse_rfc3339(en)) else {
-                continue;
-            };
-            let (sd, sm) = to_local(s);
-            let (mut ed, mut em) = to_local(en.max(s));
-            if em == 0 && ed > sd {
-                ed -= 1;
-                em = 1440;
-            }
-            for d in sd.max(range.0)..=ed.min(range.1) {
-                let start = if d == sd { sm } else { 0 };
-                let end = if d == ed { em } else { 1440 };
-                push(d, start, end, false);
-            }
-        } else if let (Some(s), Some(en)) = (&e.start.date, &e.end.date) {
-            let (Some(s), Some(en)) = (parse_date(s), parse_date(en)) else {
-                continue;
-            };
-            for d in s.max(range.0)..en.max(s + 1).min(range.1 + 1) {
-                push(d, 0, 1440, true);
-            }
-        }
+        push_event(e, ctx, seen, out);
     }
     Ok(l.next)
+}
+
+pub fn parse_event(text: &str, ctx: &Ctx) -> Result<Vec<LiveEvent>, NetErr> {
+    let e: Ev = parse(text)?;
+    let mut out = Vec::new();
+    push_event(&e, ctx, &mut HashSet::new(), &mut out);
+    Ok(out)
+}
+
+const DAY_CODES: [(&str, &str); 7] = [
+    ("MO", "Monday"),
+    ("TU", "Tuesday"),
+    ("WE", "Wednesday"),
+    ("TH", "Thursday"),
+    ("FR", "Friday"),
+    ("SA", "Saturday"),
+    ("SU", "Sunday"),
+];
+
+pub fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+pub fn describe_rrule(rule: &str) -> Option<String> {
+    let body = rule.strip_prefix("RRULE:").unwrap_or(rule);
+    let mut freq = "";
+    let mut interval = 1u32;
+    let mut days: Vec<&str> = Vec::new();
+    for part in body.split(';') {
+        let (k, v) = part.split_once('=')?;
+        match k {
+            "FREQ" => freq = v,
+            "INTERVAL" => interval = v.parse().unwrap_or(1).max(1),
+            "BYDAY" => days = v.split(',').collect(),
+            _ => {}
+        }
+    }
+    let unit = |one: &str, many: &str| {
+        if interval == 1 {
+            format!("every {one}")
+        } else {
+            format!("every {interval} {many}")
+        }
+    };
+    Some(match freq {
+        "DAILY" => unit("day", "days"),
+        "WEEKLY" => {
+            let names: Vec<String> = days
+                .iter()
+                .filter_map(|d| DAY_CODES.iter().find(|(c, _)| d.ends_with(c)))
+                .map(|(_, n)| n.to_string())
+                .collect();
+            let weekdays =
+                names.len() == 5 && !days.iter().any(|d| d.ends_with("SA") || d.ends_with("SU"));
+            if weekdays && interval == 1 {
+                "every weekday".into()
+            } else if names.is_empty() {
+                unit("week", "weeks")
+            } else if interval == 1 {
+                format!("every {}", and_list(&names))
+            } else {
+                format!("every {interval} weeks on {}", and_list(&names))
+            }
+        }
+        "MONTHLY" => unit("month", "months"),
+        "YEARLY" => unit("year", "years"),
+        _ => return None,
+    })
+}
+
+pub fn parse_rule(text: &str) -> Option<String> {
+    let e: Ev = parse(text).ok()?;
+    e.recurrence
+        .iter()
+        .find(|r| r.starts_with("RRULE:"))
+        .and_then(|r| describe_rrule(r))
+}
+
+pub fn event_url(cal_id: &str, id: &str) -> String {
+    format!("{}/{}", events_url(cal_id), pct(id))
+}
+
+pub fn move_url(cal_id: &str, id: &str) -> String {
+    format!("{}/move", event_url(cal_id, id))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteErr {
+    Offline,
+    Scope,
+    Reconnect,
+    Api,
+}
+
+pub fn write_err(e: &NetErr) -> WriteErr {
+    match e {
+        NetErr::Transport(_) => WriteErr::Offline,
+        NetErr::Status(401, _) => WriteErr::Reconnect,
+        NetErr::Status(403, body)
+            if body.contains("insufficient") || body.contains("INSUFFICIENT") =>
+        {
+            WriteErr::Scope
+        }
+        _ => WriteErr::Api,
+    }
 }
 
 #[derive(Deserialize)]
@@ -656,7 +880,9 @@ mod tests {
         assert!(u.contains("code_challenge=CH&code_challenge_method=S256"));
         assert!(u.contains("access_type=offline"));
         assert!(u.contains("gmail.readonly"));
-        assert!(u.contains("calendar.readonly"));
+        assert!(u.contains("calendar.events"));
+        assert!(u.contains("calendar.calendarlist.readonly"));
+        assert!(!u.contains("auth%2Fcalendar+") && !u.contains("auth%2Fcalendar%20"));
         assert!(!u.contains("gmail.modify"));
     }
 
@@ -676,6 +902,9 @@ mod tests {
         assert_eq!(ids, ["primary@example.com", "work@example.com"]);
         assert_eq!(cals[0].color, 0x039be5);
         assert_eq!(cals[1].color, 0x123456);
+        assert!(cals[0].writable && cals[0].primary);
+        assert!(!cals[1].writable);
+        assert_eq!(cals[1].name, "Work");
     }
 
     #[test]
@@ -683,16 +912,14 @@ mod tests {
         let day = days_from_civil(2026, 12, 10);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let next = parse_events(
-            &fixture("events.json"),
-            0x039be5,
-            (day - 1, day + 7),
-            "me@example.com",
-            &utc_plus_one,
-            &mut seen,
-            &mut out,
-        )
-        .unwrap();
+        let ctx = Ctx {
+            cal: "primary@example.com",
+            cal_color: 0x039be5,
+            range: (day - 1, day + 7),
+            email: "me@example.com",
+            to_local: &utc_plus_one,
+        };
+        let next = parse_events(&fixture("events.json"), &ctx, &mut seen, &mut out).unwrap();
         assert_eq!(next.as_deref(), Some("page2"));
         let titles: Vec<&str> = out.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(
@@ -732,16 +959,14 @@ mod tests {
         );
 
         let mut again = Vec::new();
-        parse_events(
-            &fixture("events.json"),
-            0,
-            (day - 1, day + 7),
-            "",
-            &utc_plus_one,
-            &mut seen,
-            &mut again,
-        )
-        .unwrap();
+        let ctx2 = Ctx {
+            cal: "x",
+            cal_color: 0,
+            range: (day - 1, day + 7),
+            email: "",
+            to_local: &utc_plus_one,
+        };
+        parse_events(&fixture("events.json"), &ctx2, &mut seen, &mut again).unwrap();
         assert_eq!(again.len(), 1, "duplicates across calendars are dropped");
     }
 
@@ -783,6 +1008,109 @@ mod tests {
         assert_eq!(event_color("11"), Some(0xd50000));
         assert_eq!(event_color("0"), None);
         assert_eq!(event_color("12"), None);
+    }
+
+    #[test]
+    fn single_event_metadata() {
+        let day = days_from_civil(2026, 12, 11);
+        let ctx = Ctx {
+            cal: "primary@example.com",
+            cal_color: 0x039be5,
+            range: (day - 1, day + 7),
+            email: "",
+            to_local: &utc_plus_one,
+        };
+        let json = r#"{"id":"abc_20261211T100000Z","recurringEventId":"abc","summary":"Team standup",
+            "start":{"dateTime":"2026-12-11T10:00:00Z","timeZone":"Europe/Madrid"},
+            "end":{"dateTime":"2026-12-11T10:15:00Z"},
+            "organizer":{"email":"alex@x.com","displayName":"Alex Rivera"},
+            "attendees":[{"email":"alex@x.com","organizer":true},{"email":"me@x.com","self":true},
+              {"email":"b@x.com"},{"email":"room@x.com","resource":true}],
+            "location":"Room 1","description":"Line one<br>Line &amp; two"}"#;
+        let out = parse_event(json, &ctx).unwrap();
+        assert_eq!(out.len(), 1);
+        let m = out[0].meta.as_ref().unwrap();
+        assert_eq!(m.id, "abc_20261211T100000Z");
+        assert_eq!(m.recurring.as_deref(), Some("abc"));
+        assert_eq!(m.organizer.as_deref(), Some("Alex Rivera"));
+        assert_eq!(m.guests, 2);
+        assert_eq!(m.notes, "Line one\nLine & two");
+        assert_eq!(m.tz.as_deref(), Some("Europe/Madrid"));
+        assert_eq!((m.from, m.to), ((day, 660), (day, 675)));
+
+        let mine = json.replace(
+            "\"organizer\":{\"email\":\"alex@x.com\",\"displayName\":\"Alex Rivera\"}",
+            "\"organizer\":{\"self\":true}",
+        );
+        assert_eq!(
+            parse_event(&mine, &ctx).unwrap()[0]
+                .meta
+                .as_ref()
+                .unwrap()
+                .organizer,
+            None
+        );
+
+        let all_day = r#"{"id":"v","summary":"VAT","start":{"date":"2026-12-11"},"end":{"date":"2026-12-13"}}"#;
+        let out = parse_event(all_day, &ctx).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].meta.as_ref().unwrap().to, (day + 2, 0));
+    }
+
+    #[test]
+    fn rrules() {
+        assert_eq!(
+            describe_rrule("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR").as_deref(),
+            Some("every weekday")
+        );
+        assert_eq!(
+            describe_rrule("RRULE:FREQ=WEEKLY;BYDAY=TU,TH").as_deref(),
+            Some("every Tuesday and Thursday")
+        );
+        assert_eq!(
+            describe_rrule("RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO").as_deref(),
+            Some("every 2 weeks on Monday")
+        );
+        assert_eq!(
+            describe_rrule("RRULE:FREQ=DAILY").as_deref(),
+            Some("every day")
+        );
+        assert_eq!(
+            describe_rrule("RRULE:FREQ=MONTHLY;BYMONTHDAY=3").as_deref(),
+            Some("every month")
+        );
+        assert_eq!(describe_rrule("RRULE:FREQ=SECONDLY"), None);
+        assert_eq!(
+            parse_rule(r#"{"recurrence":["EXDATE:x","RRULE:FREQ=YEARLY"]}"#).as_deref(),
+            Some("every year")
+        );
+    }
+
+    #[test]
+    fn write_errors() {
+        assert_eq!(
+            write_err(&NetErr::Transport("dns".into())),
+            WriteErr::Offline
+        );
+        assert_eq!(
+            write_err(&NetErr::Status(401, String::new())),
+            WriteErr::Reconnect
+        );
+        assert_eq!(
+            write_err(&NetErr::Status(
+                403,
+                "ACCESS_TOKEN_SCOPE_INSUFFICIENT".into()
+            )),
+            WriteErr::Scope
+        );
+        assert_eq!(
+            write_err(&NetErr::Status(403, "forbiddenForNonOrganizer".into())),
+            WriteErr::Api
+        );
+        assert_eq!(
+            write_err(&NetErr::Status(500, String::new())),
+            WriteErr::Api
+        );
     }
 
     #[test]

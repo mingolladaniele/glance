@@ -2,6 +2,7 @@
 
 mod config;
 mod data;
+mod form;
 mod google;
 mod icon;
 mod layout;
@@ -22,11 +23,12 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -42,7 +44,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LEFT, VK_RIGHT,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, Shell_NotifyIconGetRect, Shell_NotifyIconW, ABM_GETTASKBARPOS, APPBARDATA,
@@ -63,8 +66,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::data::Task;
+use crate::form::{Act, Form, Other, Status, FORM_W};
 use crate::sys::{log, qpc, qpc_ms};
-use crate::ui::{Gfx, Hit, Panel, HEAD_H, WIDTH};
+use crate::ui::{rect, Gfx, Hit, Panel, Sel, HEAD_H, WIDTH};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_PANEL: u32 = WM_APP + 3;
@@ -86,8 +90,21 @@ const CMD_GOOGLE: usize = 3;
 const CMD_CONFIG: usize = 4;
 const STARTUP_QUIET_MS: u64 = 1500;
 
+struct FormWin {
+    hwnd: HWND,
+    gfx: Gfx,
+    form: Option<Form>,
+    src: Option<(i32, usize)>,
+    pos: (i32, i32),
+    size: (i32, i32),
+    mouse: Option<(f32, f32)>,
+    tracking: bool,
+    seq: u64,
+}
+
 struct App {
     hwnd: HWND,
+    fw: FormWin,
     gfx: Gfx,
     panel: Panel,
     visible: bool,
@@ -124,6 +141,37 @@ fn set_attr<T>(hwnd: HWND, attr: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBU
     }
 }
 
+fn corner_radius(dpi: f32) -> i32 {
+    (8.0 * dpi / 96.0).round() as i32
+}
+
+fn apply_region(hwnd: HWND, w: i32, h: i32, radius: i32, round_left: bool, round_right: bool) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let full = CreateRoundRectRgn(0, 0, w, h, radius * 2, radius * 2);
+        if full.is_invalid() {
+            return;
+        }
+        if !round_left {
+            let square = CreateRectRgn(0, 0, radius, h);
+            if !square.is_invalid() {
+                let _ = CombineRgn(Some(full), Some(full), Some(square), RGN_OR);
+                let _ = DeleteObject(square.into());
+            }
+        }
+        if !round_right {
+            let square = CreateRectRgn(w - radius, 0, w, h);
+            if !square.is_invalid() {
+                let _ = CombineRgn(Some(full), Some(full), Some(square), RGN_OR);
+                let _ = DeleteObject(square.into());
+            }
+        }
+        SetWindowRgn(hwnd, Some(full), true);
+    }
+}
+
 fn tray(hwnd: HWND, add: bool) {
     unsafe {
         let mut nid = NOTIFYICONDATAW {
@@ -140,7 +188,8 @@ fn tray(hwnd: HWND, add: bool) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon::tray_icon(size);
-        for (d, s) in nid.szTip.iter_mut().zip("Glance".encode_utf16()) {
+        let tip = if sys::dev() { "Glance dev" } else { "Glance" };
+        for (d, s) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *d = s;
         }
         nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -216,9 +265,34 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     unsafe { GetWindowRect(hwnd, &mut r).ok().map(|_| r) }
 }
 
+fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(vk.0 as i32) < 0 }
+}
+
 fn trim_memory() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// What the event form does when a click lands on the main panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Away {
+    /// No form was open; the click proceeds with nothing to close.
+    None,
+    /// Close the open form, then reopen it for the clicked row (event or Add event).
+    Reopen,
+    /// Close the open form; the click is not a form opener.
+    Close,
+}
+
+fn form_away(open: bool, hit: Option<Hit>) -> Away {
+    if !open {
+        return Away::None;
+    }
+    match hit {
+        Some(Hit::Event(_)) | Some(Hit::AddEvent) => Away::Reopen,
+        _ => Away::Close,
     }
 }
 
@@ -239,10 +313,401 @@ impl App {
                     SWP_NOACTIVATE,
                 );
             }
+            self.shape_panel();
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        if self.fw.form.is_some() {
+            self.form_update();
+        }
+    }
+
+    fn others(&self, day: i32) -> Vec<Other> {
+        self.panel
+            .store
+            .days
+            .get(&day)
+            .map(|d| {
+                d.events
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| Other {
+                        id: e.meta.as_ref().map(|m| m.id.clone()),
+                        idx,
+                        start: e.start,
+                        end: e.end,
+                        title: e.title.clone(),
+                        all_day: e.all_day,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn open_new_event(&mut self) {
+        let p = &self.panel;
+        let others = self.others(p.day);
+        self.fw.seq += 1;
+        let f = Form::new_event(
+            p.day,
+            p.today,
+            p.now,
+            &others,
+            p.store.calendars(),
+            self.fw.seq,
+        );
+        self.panel.sel = Some(Sel::Add);
+        self.fw.src = None;
+        log("event form opened: new");
+        self.open_form(f);
+    }
+
+    fn open_edit_event(&mut self, i: usize) {
+        let day = self.panel.day;
+        let cals = self.panel.store.calendars();
+        self.fw.seq += 1;
+        let seq = self.fw.seq;
+        let Some(e) = self
+            .panel
+            .store
+            .days
+            .get(&day)
+            .and_then(|d| d.events.get(i))
+        else {
+            return;
+        };
+        let f = Form::edit(e, day, i, cals, seq);
+        let id = e.meta.as_ref().map(|m| m.id.clone());
+        if let (Some(m), true) = (&e.meta, self.panel.store.is_live()) {
+            if let Some(master) = &m.recurring {
+                self.sync.send(sync::Cmd::Rule {
+                    seq,
+                    cal: m.cal.clone(),
+                    id: master.clone(),
+                });
+            }
+        }
+        self.panel.sel = Some(Sel::Event(day, i, id));
+        self.fw.src = Some((day, i));
+        log("event form opened: edit");
+        self.open_form(f);
+    }
+
+    fn open_form(&mut self, f: Form) {
+        self.fw.form = Some(f);
+        self.fw.mouse = None;
+        self.form_place();
+        unsafe {
+            let _ = SetForegroundWindow(self.fw.hwnd);
+        }
+    }
+
+    fn close_form(&mut self, focus_main: bool) {
+        if self.fw.form.take().is_none() {
+            return;
+        }
+        self.panel.sel = None;
+        self.fw.src = None;
+        unsafe {
+            if focus_main && self.visible {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            let _ = ShowWindow(self.fw.hwnd, SW_HIDE);
+        }
+        log("event form closed");
+        if self.visible {
+            self.panel.build(&self.gfx);
+            self.shape_panel();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn form_size(&mut self) -> Option<(i32, i32)> {
+        let others = self.fw.form.as_ref().map(|f| self.others(f.day));
+        let f = self.fw.form.as_mut()?;
+        let s = self.dpi / 96.0;
+        f.build(&self.fw.gfx, self.fw.mouse, &others.unwrap_or_default());
+        let usable = self.place.usable;
+        let max_h = usable.height() - 2 * self.place.margin;
+        Some((
+            (FORM_W * s).ceil() as i32,
+            ((f.height * s).ceil() as i32).min(max_h.max(1)),
+        ))
+    }
+
+    fn form_position(&self, size: (i32, i32)) -> (i32, i32) {
+        let s = self.dpi / 96.0;
+        let margin = (8.0 * s).round() as i32;
+        let usable = self.place.usable;
+        let panel = layout::Rect {
+            left: self.origin.0,
+            top: self.origin.1,
+            right: self.origin.0 + self.size.0,
+            bottom: self.origin.1 + self.size.1,
+        };
+        let x = layout::left_of_panel(panel, usable, size.0);
+        let row = match self.fw.src {
+            Some((d, i)) if d == self.panel.day => self.panel.event_rows.get(i).copied(),
+            _ => self.panel.add_row,
+        };
+        let y = match row {
+            Some(row) => {
+                let source = layout::Rect {
+                    left: self.origin.0 + (row.left * s).round() as i32,
+                    top: self.origin.1 + (row.top * s).round() as i32,
+                    right: self.origin.0 + (row.right * s).round() as i32,
+                    bottom: self.origin.1 + (row.bottom * s).round() as i32,
+                };
+                layout::centred_on_row(source, usable, size.1, margin)
+            }
+            None => layout::centred_on_row(panel, usable, size.1, margin),
+        };
+        (x, y)
+    }
+
+    fn form_place(&mut self) {
+        let Some(size) = self.form_size() else {
+            return;
+        };
+        let pos = self.form_position(size);
+        let fw = &mut self.fw;
+        fw.pos = pos;
+        fw.size = size;
+        unsafe {
+            let _ = SetWindowPos(
+                fw.hwnd,
+                Some(HWND_TOPMOST),
+                pos.0,
+                pos.1,
+                size.0,
+                size.1,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        self.shape_form();
+        self.shape_panel();
+        self.form_paint();
+    }
+
+    fn form_update(&mut self) {
+        let Some(size) = self.form_size() else {
+            return;
+        };
+        let fw = &mut self.fw;
+        let moved = size != fw.size;
+        fw.size = size;
+        let hwnd = fw.hwnd;
+        let pos = fw.pos;
+        let visible = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool()
+        };
+        if moved || !visible {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    pos.0,
+                    pos.1,
+                    size.0,
+                    size.1,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            self.shape_form();
+        }
+        self.form_paint();
+    }
+
+    fn form_paint(&mut self) {
+        let fw = &mut self.fw;
+        let Some(f) = fw.form.as_ref() else {
+            return;
+        };
+        let size = D2D_SIZE_U {
+            width: fw.size.0 as u32,
+            height: fw.size.1 as u32,
+        };
+        let clip = rect(0.0, 0.0, FORM_W, 10000.0);
+        if let Err(e) = fw.gfx.draw(fw.hwnd, &f.prims, clip, size, self.dpi) {
+            log(&format!("form draw failed: {e}"));
+        }
+    }
+
+    fn shape_panel(&self) {
+        let radius = corner_radius(self.dpi);
+        let round_left = self.fw.form.is_none();
+        apply_region(self.hwnd, self.size.0, self.size.1, radius, round_left, true);
+    }
+
+    fn shape_form(&self) {
+        let radius = corner_radius(self.dpi);
+        apply_region(
+            self.fw.hwnd,
+            self.fw.size.0,
+            self.fw.size.1,
+            radius,
+            true,
+            false,
+        );
+    }
+
+    fn form_act(&mut self, act: Act) {
+        match act {
+            Act::None => return,
+            Act::Redraw => {}
+            Act::Close => {
+                self.close_form(true);
+                return;
+            }
+            Act::Open(link) => sys::open_url(&link),
+            Act::Save => self.save_form(),
+            Act::Delete => self.delete_form(),
+        }
+        if self.fw.form.is_some() {
+            self.form_update();
+        }
+    }
+
+    fn save_form(&mut self) {
+        let live = self.panel.store.is_live();
+        let Some(f) = self.fw.form.as_mut() else {
+            return;
+        };
+        if live {
+            f.status = Status::Saving;
+            log("event save sent");
+            self.sync
+                .send(sync::Cmd::Save(f.write(&data::local_offset)));
+            return;
+        }
+        let ev = f.as_event();
+        let day = f.day;
+        if let Some((d, i)) = self.fw.src {
+            if let Some(list) = self.panel.store.days.get_mut(&d) {
+                if i < list.events.len() {
+                    list.events.remove(i);
+                }
+            }
+        }
+        let list = &mut self.panel.store.days.entry(day).or_default().events;
+        list.push(ev);
+        list.sort_by_key(|e| (!e.all_day, e.start, e.end));
+        log("sample event saved locally");
+        self.close_form(true);
+        self.set_day(day);
+        self.update();
+    }
+
+    fn delete_form(&mut self) {
+        let live = self.panel.store.is_live();
+        let Some(f) = self.fw.form.as_mut() else {
+            return;
+        };
+        if live {
+            if let (Some(cal), Some(id)) = (f.orig_cal.clone(), f.id.clone()) {
+                f.status = Status::Deleting;
+                log("event delete sent");
+                self.sync.send(sync::Cmd::Delete {
+                    seq: f.seq,
+                    cal,
+                    id,
+                });
+            }
+            return;
+        }
+        if let Some((d, i)) = self.fw.src {
+            if let Some(list) = self.panel.store.days.get_mut(&d) {
+                if i < list.events.len() {
+                    list.events.remove(i);
+                }
+            }
+        }
+        log("sample event deleted locally");
+        self.close_form(true);
+        self.update();
+    }
+
+    fn replies(&mut self) {
+        for r in self.sync.replies() {
+            let Some(f) = self.fw.form.as_mut() else {
+                continue;
+            };
+            match r {
+                sync::Reply::Saved { seq, day } if seq == f.seq => {
+                    log("event saved");
+                    self.close_form(true);
+                    self.set_day(day);
+                    self.update();
+                }
+                sync::Reply::Deleted { seq } if seq == f.seq => {
+                    log("event deleted");
+                    self.close_form(true);
+                    self.update();
+                }
+                sync::Reply::Failed { seq, err } if seq == f.seq => {
+                    let deleting = f.status == Status::Deleting;
+                    f.status = Status::Failed(err, deleting);
+                    self.form_update();
+                }
+                sync::Reply::Rule { seq, text } if seq == f.seq => {
+                    f.rule = Some(text);
+                    self.form_update();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn form_key(&mut self, vk: u16) {
+        let Some(f) = self.fw.form.as_mut() else {
+            return;
+        };
+        let act = match vk {
+            v if v == VK_ESCAPE.0 => f.escape(),
+            v if v == VK_TAB.0 => {
+                f.tab(key_down(VK_SHIFT));
+                Act::Redraw
+            }
+            v if v == VK_RETURN.0 => f.enter(key_down(VK_CONTROL)),
+            v if v == VK_UP.0 => f.arrow(1, true),
+            v if v == VK_DOWN.0 => f.arrow(-1, true),
+            v if v == VK_LEFT.0 => f.arrow(-1, false),
+            v if v == VK_RIGHT.0 => f.arrow(1, false),
+            _ => Act::None,
+        };
+        self.form_act(act);
+    }
+
+    fn form_char(&mut self, c: u16) {
+        let Some(f) = self.fw.form.as_mut() else {
+            return;
+        };
+        let act = match c {
+            0x08 => f.backspace(false),
+            0x7f => f.backspace(true),
+            0x16 => f.type_text(&clipboard_text()),
+            0x20 => f.space(),
+            0xd800..=0xdbff => {
+                self.surrogate = Some(c);
+                Act::None
+            }
+            c if c > 0x20 => {
+                let units: Vec<u16> = self.surrogate.take().into_iter().chain([c]).collect();
+                f.type_text(&String::from_utf16_lossy(&units))
+            }
+            _ => Act::None,
+        };
+        self.form_act(act);
+    }
+
+    fn form_mouse(&self, lp: LPARAM) -> (f32, f32) {
+        let s = self.dpi / 96.0;
+        let x = (lp.0 & 0xffff) as i16 as f32 / s;
+        let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 / s;
+        (x, y)
     }
 
     fn show(&mut self, t0: i64, pinned: bool) {
@@ -321,6 +786,7 @@ impl App {
                 self.size.1,
                 SWP_SHOWWINDOW,
             );
+            self.shape_panel();
             self.paint();
             let _ = SetForegroundWindow(self.hwnd);
             SetTimer(Some(self.hwnd), TIMER_POLL, 1000, None);
@@ -346,7 +812,9 @@ impl App {
     }
 
     fn over_panel(&self) -> bool {
-        self.visible && cursor_in(window_rect(self.hwnd))
+        self.visible
+            && (cursor_in(window_rect(self.hwnd))
+                || (self.fw.form.is_some() && cursor_in(window_rect(self.fw.hwnd))))
     }
 
     fn hover_tick(&mut self) {
@@ -375,6 +843,7 @@ impl App {
         if !self.visible {
             return;
         }
+        self.close_form(false);
         self.visible = false;
         self.pinned = false;
         self.hidden_at = unsafe { GetTickCount64() };
@@ -395,7 +864,8 @@ impl App {
             width: self.size.0 as u32,
             height: self.size.1 as u32,
         };
-        if let Err(e) = self.gfx.draw(self.hwnd, &self.panel, size, self.dpi) {
+        let (prims, clip) = self.panel.scene();
+        if let Err(e) = self.gfx.draw(self.hwnd, prims, clip, size, self.dpi) {
             log(&format!("draw failed: {e}"));
         }
         if let Some(t0) = self.open_t0.take() {
@@ -466,6 +936,9 @@ impl App {
 
     fn click(&mut self, pos: (f32, f32)) {
         let hit = self.panel.hits_at(Some(pos)).last().copied();
+        if form_away(self.fw.form.is_some(), hit) != Away::None {
+            self.close_form(false);
+        }
         self.panel.focus = hit == Some(Hit::Add);
         let p = &mut self.panel;
         match hit {
@@ -520,19 +993,8 @@ impl App {
                     _ => log("join: no live meeting link (sample data)"),
                 }
             }
-            Some(Hit::Event(i)) => {
-                let day = p.day;
-                match p
-                    .store
-                    .days
-                    .get(&day)
-                    .and_then(|d| d.events.get(i))
-                    .and_then(|e| e.link.clone())
-                {
-                    Some(link) => sys::open_url(&link),
-                    None => log("event has no link (sample data)"),
-                }
-            }
+            Some(Hit::Event(i)) => self.open_edit_event(i),
+            Some(Hit::AddEvent) => self.open_new_event(),
             Some(Hit::Task(i)) => {
                 let day = p.day;
                 if let Some(id) = p
@@ -608,7 +1070,11 @@ impl App {
 
     fn key(&mut self, vk: u16) {
         if vk == VK_ESCAPE.0 {
-            self.hide();
+            if self.fw.form.is_some() {
+                self.close_form(false);
+            } else {
+                self.hide();
+            }
             return;
         }
         if self.panel.focus {
@@ -664,12 +1130,14 @@ fn context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, CMD_CONFIG, w!("Open config file"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let on = sys::autostart_enabled();
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED },
-            CMD_AUTOSTART,
-            w!("Start at login"),
-        );
+        if !sys::dev() {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_AUTOSTART,
+                w!("Start at login"),
+            );
+        }
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -783,6 +1251,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ACTIVATE => {
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
                 with_app(|a| {
+                    if lp.0 != 0 && lp.0 == a.fw.hwnd.0 as isize {
+                        return;
+                    }
                     if a.pinned || !(a.over_icon() || a.over_panel()) {
                         a.hide();
                     }
@@ -849,6 +1320,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => {}
         })),
         sync::WM_DATA => handled(with_app(|a| a.data_arrived())),
+        sync::WM_REPLY => handled(with_app(|a| a.replies())),
         WM_DPICHANGED => Some(LRESULT(0)),
         WM_QUERYENDSESSION => {
             log("query end session");
@@ -879,6 +1351,102 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
 }
 
+fn main_class() -> windows::core::PCWSTR {
+    if sys::dev() {
+        w!("GlanceDevWnd")
+    } else {
+        w!("GlanceWnd")
+    }
+}
+
+unsafe fn flyout_frame(hwnd: HWND) {
+    set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32);
+    set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
+    set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
+    set_attr(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
+    let _ = DwmExtendFrameIntoClientArea(
+        hwnd,
+        &MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        },
+    );
+}
+
+unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = |r: Option<()>| -> Option<LRESULT> { r.map(|_| LRESULT(0)) };
+    let result: Option<LRESULT> = match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut ps);
+            with_app(|a| a.form_paint());
+            let _ = EndPaint(hwnd, &ps);
+            Some(LRESULT(0))
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+                with_app(|a| {
+                    if a.fw.form.is_none() || (lp.0 != 0 && lp.0 == a.hwnd.0 as isize) {
+                        return;
+                    }
+                    log("event form lost focus to another window");
+                    a.hide();
+                });
+            }
+            None
+        }
+        WM_MOUSEMOVE => handled(with_app(|a| {
+            let pos = a.form_mouse(lp);
+            if !a.fw.tracking {
+                a.fw.tracking = true;
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                });
+            }
+            let before =
+                a.fw.form
+                    .as_ref()
+                    .and_then(|f| a.fw.mouse.and_then(|m| f.hit_at(m)));
+            a.fw.mouse = Some(pos);
+            let after = a.fw.form.as_ref().and_then(|f| f.hit_at(pos));
+            if before != after {
+                a.form_update();
+            }
+        })),
+        WM_MOUSELEAVE => handled(with_app(|a| {
+            a.fw.tracking = false;
+            a.fw.mouse = None;
+            a.form_update();
+        })),
+        WM_LBUTTONDOWN => handled(with_app(|a| {
+            let pos = a.form_mouse(lp);
+            a.fw.mouse = Some(pos);
+            if let Some(act) = a.fw.form.as_mut().map(|f| f.click(pos)) {
+                a.form_act(act);
+            }
+        })),
+        WM_MOUSEWHEEL => handled(with_app(|a| {
+            let delta = ((wp.0 >> 16) & 0xffff) as i16;
+            let s = a.dpi / 96.0;
+            let x = ((lp.0 & 0xffff) as i16 as i32 - a.fw.pos.0) as f32 / s;
+            let y = (((lp.0 >> 16) & 0xffff) as i16 as i32 - a.fw.pos.1) as f32 / s;
+            let dir = if delta > 0 { 1 } else { -1 };
+            if let Some(act) = a.fw.form.as_mut().map(|f| f.wheel((x, y), dir)) {
+                a.form_act(act);
+            }
+        })),
+        WM_KEYDOWN => handled(with_app(|a| a.form_key(wp.0 as u16))),
+        WM_CHAR => handled(with_app(|a| a.form_char(wp.0 as u16))),
+        _ => None,
+    };
+    result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+}
+
 unsafe fn dark_menus() {
     type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
     type FlushMenuThemes = unsafe extern "system" fn();
@@ -893,7 +1461,7 @@ unsafe fn dark_menus() {
 }
 
 unsafe fn show_running_instance() {
-    let Ok(hwnd) = FindWindowW(w!("GlanceWnd"), None) else {
+    let Ok(hwnd) = FindWindowW(main_class(), None) else {
         return;
     };
     let mut pid = 0;
@@ -908,7 +1476,15 @@ fn main() {
     let t0 = qpc();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _mutex = CreateMutexW(None, false, w!("Local\\Glance.SingleInstance"));
+        let _mutex = CreateMutexW(
+            None,
+            false,
+            if sys::dev() {
+                w!("Local\\GlanceDev.SingleInstance")
+            } else {
+                w!("Local\\Glance.SingleInstance")
+            },
+        );
         if GetLastError() == ERROR_ALREADY_EXISTS {
             log("another instance is running, asking it to open the panel");
             show_running_instance();
@@ -926,13 +1502,18 @@ fn main() {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("GlanceWnd"),
+            lpszClassName: main_class(),
             ..Default::default()
         };
         RegisterClassExW(&class);
+        RegisterClassExW(&WNDCLASSEXW {
+            lpfnWndProc: Some(form_proc),
+            lpszClassName: w!("GlanceFormWnd"),
+            ..class
+        });
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            w!("GlanceWnd"),
+            main_class(),
             w!("Glance"),
             WS_POPUP,
             0,
@@ -947,19 +1528,25 @@ fn main() {
             log("window creation failed");
             return;
         };
-        set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32);
-        set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-        set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
-        set_attr(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
-        let _ = DwmExtendFrameIntoClientArea(
-            hwnd,
-            &MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            },
-        );
+        flyout_frame(hwnd);
+        let Ok(fhwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("GlanceFormWnd"),
+            w!("Glance event"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            Some(hwnd),
+            None,
+            Some(hinst.into()),
+            None,
+        ) else {
+            log("form window creation failed");
+            return;
+        };
+        flyout_frame(fhwnd);
 
         let gfx = match Gfx::new() {
             Ok(g) => g,
@@ -968,8 +1555,27 @@ fn main() {
                 return;
             }
         };
+        let mut fgfx = match Gfx::new() {
+            Ok(g) => g,
+            Err(e) => {
+                log(&format!("graphics init failed: {e}"));
+                return;
+            }
+        };
+        fgfx.tint = [0.13, 0.13, 0.135, 0.62];
         let mut app = App {
             hwnd,
+            fw: FormWin {
+                hwnd: fhwnd,
+                gfx: fgfx,
+                form: None,
+                src: None,
+                pos: (0, 0),
+                size: (0, 0),
+                mouse: None,
+                tracking: false,
+                seq: 0,
+            },
             gfx,
             panel: Panel::default(),
             visible: false,
@@ -1010,5 +1616,23 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_away_closes_the_form_but_not_the_click() {
+        // With a form open, every panel click closes it; event and Add-event clicks
+        // also reopen it in the right mode (not swallowed), other clicks only close.
+        assert_eq!(form_away(true, Some(Hit::Event(2))), Away::Reopen);
+        assert_eq!(form_away(true, Some(Hit::AddEvent)), Away::Reopen);
+        assert_eq!(form_away(true, Some(Hit::Task(0))), Away::Close);
+        assert_eq!(form_away(true, Some(Hit::Prev)), Away::Close);
+        assert_eq!(form_away(true, None), Away::Close);
+        assert_eq!(form_away(false, Some(Hit::Event(2))), Away::None);
+        assert_eq!(form_away(false, Some(Hit::AddEvent)), Away::None);
     }
 }

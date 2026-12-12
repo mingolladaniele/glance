@@ -8,14 +8,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::config::{self, Config};
-use crate::data::{self, local_midnight_utc, utc_to_local, LiveTask, Snapshot};
-use crate::google::{self, Access, RefreshErr};
-use crate::net::{call, NetErr};
+use crate::data::{self, local_midnight_utc, utc_to_local, CalInfo, LiveTask, Snapshot};
+use crate::google::{self, Access, RefreshErr, WriteErr};
+use crate::net::{call, Body, NetErr};
 use crate::secure::{read_protected, write_protected};
 use crate::sys::{app_dir, log, open_url};
 use crate::todoist;
 
 pub const WM_DATA: u32 = WM_APP + 2;
+pub const WM_REPLY: u32 = WM_APP + 4;
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 const STALE_AFTER: Duration = Duration::from_secs(90);
 const MAIL_COUNT: &str = "5";
@@ -41,11 +42,39 @@ pub enum Cmd {
     Dismiss(String),
     Connect,
     Connected(Result<String, String>),
+    Save(EventWrite),
+    Delete {
+        seq: u64,
+        cal: String,
+        id: String,
+    },
+    Rule {
+        seq: u64,
+        cal: String,
+        id: String,
+    },
+}
+
+pub struct EventWrite {
+    pub seq: u64,
+    pub id: Option<String>,
+    pub cal: String,
+    pub from_cal: Option<String>,
+    pub body: serde_json::Value,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    Saved { seq: u64, day: i32 },
+    Deleted { seq: u64 },
+    Failed { seq: u64, err: WriteErr },
+    Rule { seq: u64, text: String },
 }
 
 pub struct Handle {
     tx: Sender<Cmd>,
     pub out: Arc<Mutex<Option<Snapshot>>>,
+    replies: Arc<Mutex<Vec<Reply>>>,
 }
 
 impl Handle {
@@ -55,6 +84,13 @@ impl Handle {
 
     pub fn take(&self) -> Option<Snapshot> {
         self.out.lock().ok()?.take()
+    }
+
+    pub fn replies(&self) -> Vec<Reply> {
+        self.replies
+            .lock()
+            .map(|mut r| std::mem::take(&mut *r))
+            .unwrap_or_default()
     }
 }
 
@@ -98,6 +134,7 @@ pub fn notes(cfg: &Config, f: &Flags) -> (Option<&'static str>, Option<&'static 
 struct Worker {
     hwnd: isize,
     out: Arc<Mutex<Option<Snapshot>>>,
+    replies: Arc<Mutex<Vec<Reply>>>,
     tx: Sender<Cmd>,
     agent: ureq::Agent,
     cfg: Config,
@@ -117,9 +154,11 @@ struct Worker {
 pub fn start(hwnd: HWND) -> Handle {
     let (tx, rx) = channel();
     let out = Arc::new(Mutex::new(None));
+    let replies = Arc::new(Mutex::new(Vec::new()));
     let mut w = Worker {
         hwnd: hwnd.0 as isize,
         out: out.clone(),
+        replies: replies.clone(),
         tx: tx.clone(),
         agent: crate::net::agent(),
         cfg: Config::default(),
@@ -151,7 +190,7 @@ pub fn start(hwnd: HWND) -> Handle {
                 }
             }
         });
-    Handle { tx, out }
+    Handle { tx, out, replies }
 }
 
 impl Worker {
@@ -282,7 +321,144 @@ impl Worker {
                 self.connecting = false;
                 log(&format!("google connect failed: {e}"));
             }
+            Cmd::Save(w) => {
+                let seq = w.seq;
+                let r = match self.save_event(w) {
+                    Ok(day) => Reply::Saved { seq, day },
+                    Err(e) => {
+                        log(&format!("calendar save failed: {e}"));
+                        Reply::Failed {
+                            seq,
+                            err: self.classify(&e),
+                        }
+                    }
+                };
+                self.reply(r);
+            }
+            Cmd::Delete { seq, cal, id } => {
+                let r = match self.delete_event(&cal, &id) {
+                    Ok(()) => Reply::Deleted { seq },
+                    Err(e) => {
+                        log(&format!("calendar delete failed: {e}"));
+                        Reply::Failed {
+                            seq,
+                            err: self.classify(&e),
+                        }
+                    }
+                };
+                self.reply(r);
+            }
+            Cmd::Rule { seq, cal, id } => {
+                if !self.google_ready() {
+                    return;
+                }
+                match self.gsend("GET", &google::event_url(&cal, &id), &[], None) {
+                    Ok(t) => {
+                        if let Some(text) = google::parse_rule(&t) {
+                            self.reply(Reply::Rule { seq, text });
+                        }
+                    }
+                    Err(e) => log(&format!("recurrence lookup failed: {e}")),
+                }
+            }
         }
+    }
+
+    fn classify(&self, e: &NetErr) -> WriteErr {
+        if self.revoked || self.bad_client {
+            return WriteErr::Reconnect;
+        }
+        google::write_err(e)
+    }
+
+    fn reply(&mut self, r: Reply) {
+        if let Ok(mut q) = self.replies.lock() {
+            q.push(r);
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_REPLY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    fn cal_ctx_color(&self, cal: &str) -> u32 {
+        self.snap
+            .calendars
+            .iter()
+            .find(|c| c.id == cal)
+            .map_or(0x039be5, |c| c.color)
+    }
+
+    fn save_event(&mut self, w: EventWrite) -> Result<i32, NetErr> {
+        if !self.google_ready() {
+            return Err(NetErr::Status(401, String::new()));
+        }
+        let body = Some(Body::Json(w.body));
+        let mut text = match &w.id {
+            None => self.gsend("POST", &google::events_url(&w.cal), &[], body)?,
+            Some(id) => {
+                let src = w.from_cal.as_deref().unwrap_or(&w.cal).to_string();
+                self.gsend("PATCH", &google::event_url(&src, id), &[], body)?
+            }
+        };
+        if let (Some(id), Some(from)) = (&w.id, &w.from_cal) {
+            if *from != w.cal {
+                text = self.gsend(
+                    "POST",
+                    &google::move_url(from, id),
+                    &[("destination", w.cal.as_str())],
+                    Some(Body::Empty),
+                )?;
+            }
+        }
+        let range = self.snap.cal_range.unwrap_or((i32::MIN / 2, i32::MAX / 2));
+        let email = self.snap.email.clone();
+        let ctx = google::Ctx {
+            cal: &w.cal,
+            cal_color: self.cal_ctx_color(&w.cal),
+            range,
+            email: &email,
+            to_local: &utc_to_local,
+        };
+        let fresh = google::parse_event(&text, &ctx)?;
+        let day = fresh
+            .first()
+            .and_then(|e| e.meta.as_ref())
+            .map_or(data::now().0, |m| m.from.0);
+        let new_id = fresh
+            .first()
+            .and_then(|e| e.meta.as_ref())
+            .map(|m| m.id.clone());
+        let old = w.id.or(new_id);
+        self.snap
+            .events
+            .retain(|e| e.meta.as_ref().map(|m| Some(&m.id)) != Some(old.as_ref()));
+        self.snap.events.extend(fresh);
+        log("calendar: event saved");
+        self.publish();
+        self.save_cache();
+        Ok(day)
+    }
+
+    fn delete_event(&mut self, cal: &str, id: &str) -> Result<(), NetErr> {
+        if !self.google_ready() {
+            return Err(NetErr::Status(401, String::new()));
+        }
+        match self.gsend("DELETE", &google::event_url(cal, id), &[], None) {
+            Ok(_) | Err(NetErr::Status(410, _)) => {}
+            Err(e) => return Err(e),
+        }
+        self.snap
+            .events
+            .retain(|e| e.meta.as_ref().is_none_or(|m| m.id != id));
+        log("calendar: event deleted");
+        self.publish();
+        self.save_cache();
+        Ok(())
     }
 
     fn connect(&mut self) {
@@ -397,16 +573,36 @@ impl Worker {
     }
 
     fn gget(&mut self, url: &str, query: &[(&str, &str)]) -> Result<String, NetErr> {
+        self.gsend("GET", url, query, None)
+    }
+
+    fn gsend(
+        &mut self,
+        method: &str,
+        url: &str,
+        query: &[(&str, &str)],
+        body: Option<Body>,
+    ) -> Result<String, NetErr> {
+        let json = match &body {
+            Some(Body::Json(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let empty = matches!(body, Some(Body::Empty));
         for attempt in 0..2 {
             let token = self.access_token()?;
             let mut req = self
                 .agent
-                .get(url)
+                .request(method, url)
                 .set("Authorization", &format!("Bearer {token}"));
             for (k, v) in query {
                 req = req.query(k, v);
             }
-            match call(req, None) {
+            let b = match (&json, empty) {
+                (Some(v), _) => Some(Body::Json(v.clone())),
+                (None, true) => Some(Body::Empty),
+                _ => None,
+            };
+            match call(req, b) {
                 Err(NetErr::Status(401, _)) if attempt == 0 && !self.revoked => self.access = None,
                 r => return r,
             }
@@ -443,6 +639,16 @@ impl Worker {
             }
             let text = self.gget(&google::calendar_list_url(), &q)?;
             let (mut c, next) = google::parse_calendar_list(&text)?;
+            if page.is_none() {
+                self.snap.calendars.clear();
+            }
+            self.snap.calendars.extend(c.iter().map(|c| CalInfo {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                color: c.color,
+                writable: c.writable,
+                primary: c.primary,
+            }));
             cals.append(&mut c);
             page = next;
             if page.is_none() {
@@ -468,15 +674,14 @@ impl Worker {
                     q.push(("pageToken", p));
                 }
                 let text = self.gget(&google::events_url(&cal.id), &q)?;
-                page = google::parse_events(
-                    &text,
-                    cal.color,
+                let ctx = google::Ctx {
+                    cal: &cal.id,
+                    cal_color: cal.color,
                     range,
-                    &email,
-                    &utc_to_local,
-                    &mut seen,
-                    &mut out,
-                )?;
+                    email: &email,
+                    to_local: &utc_to_local,
+                };
+                page = google::parse_events(&text, &ctx, &mut seen, &mut out)?;
                 if page.is_none() {
                     break;
                 }
