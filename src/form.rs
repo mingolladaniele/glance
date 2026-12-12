@@ -13,6 +13,8 @@ const ROW_R: f32 = 336.0;
 const VAL_X: f32 = 79.0;
 const NOTES_MAX_H: f32 = 144.0;
 const DAY_MIN: u32 = 1440;
+const TIME_ERR: &str = "Not a valid time. Use 24-hour time, like 9:00 or 1930.";
+const DUR_ERR: &str = "Not a valid duration. Use minutes (45) or hours (1h30).";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -34,6 +36,7 @@ pub enum Field {
     Day,
     Start,
     End,
+    Duration,
     AllDay,
     Calendar,
     Where,
@@ -102,6 +105,8 @@ pub struct Form {
     pub dirty: bool,
     pub focus: Field,
     pub buf: String,
+    pub time_sel: bool,
+    pub time_err: Option<String>,
     pub seq: u64,
     pub calendars: Vec<CalInfo>,
     pub prims: Vec<Prim>,
@@ -121,6 +126,29 @@ pub fn parse_time(s: &str) -> Option<u32> {
     }
     let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
     (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+pub fn parse_duration(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(i) = s.find(['h', 'H']) {
+        let h: u32 = s[..i].parse().ok()?;
+        let rest = &s[i + 1..];
+        let m: u32 = if rest.is_empty() {
+            0
+        } else {
+            rest.parse().ok()?
+        };
+        return (m < 60).then_some(h * 60 + m);
+    }
+    if let Some(i) = s.find([':', '.']) {
+        let h: u32 = s[..i].parse().ok()?;
+        let m: u32 = s[i + 1..].parse().ok()?;
+        return (m < 60).then_some(h * 60 + m);
+    }
+    s.parse().ok()
 }
 
 pub fn next_free(day: i32, today: i32, now: u32, events: &[Other]) -> u32 {
@@ -193,6 +221,8 @@ impl Form {
             dirty: false,
             focus: Field::Title,
             buf: String::new(),
+            time_sel: false,
+            time_err: None,
             seq,
             calendars,
             prims: Vec::new(),
@@ -340,20 +370,43 @@ impl Form {
         self.buf = match self.focus {
             Field::Start => hm(self.start),
             Field::End => hm(self.end % DAY_MIN),
+            Field::Duration => hm(self.end.saturating_sub(self.start)),
             _ => String::new(),
         };
+        self.time_sel = matches!(self.focus, Field::Start | Field::End | Field::Duration);
     }
 
     fn commit_buf(&mut self) {
-        let v = parse_time(&self.buf);
-        match (self.focus, v) {
-            (Field::Start, Some(v)) if v != self.start => self.set_start(v),
-            (Field::End, Some(v)) => {
-                let e = self.typed_end(v);
-                if e != self.end {
-                    self.set_end(e);
+        match self.focus {
+            Field::Start => match parse_time(&self.buf) {
+                Some(v) => {
+                    self.time_err = None;
+                    if v != self.start {
+                        self.set_start(v);
+                    }
                 }
-            }
+                None => self.time_err = Some(TIME_ERR.into()),
+            },
+            Field::End => match parse_time(&self.buf) {
+                Some(v) => {
+                    self.time_err = None;
+                    let e = self.typed_end(v);
+                    if e != self.end {
+                        self.set_end(e);
+                    }
+                }
+                None => self.time_err = Some(TIME_ERR.into()),
+            },
+            Field::Duration => match parse_duration(&self.buf) {
+                Some(d) if d > 0 => {
+                    self.time_err = None;
+                    let e = self.start + d;
+                    if e != self.end {
+                        self.set_end(e);
+                    }
+                }
+                _ => self.time_err = Some(DUR_ERR.into()),
+            },
             _ => {}
         }
         self.load_buf();
@@ -373,7 +426,7 @@ impl Form {
             v.push(Field::Title);
             v.push(Field::Day);
             if !self.all_day {
-                v.extend([Field::Start, Field::End]);
+                v.extend([Field::Start, Field::End, Field::Duration]);
             }
             v.push(Field::AllDay);
             if !self.cal_fixed() {
@@ -418,45 +471,68 @@ impl Form {
             Field::Title => Some(&mut self.title),
             Field::Where => Some(&mut self.place),
             Field::Notes => Some(&mut self.notes),
-            Field::Start | Field::End => Some(&mut self.buf),
+            Field::Start | Field::End | Field::Duration => Some(&mut self.buf),
             _ => None,
         }
     }
 
     pub fn type_text(&mut self, s: &str) -> Act {
         let time = matches!(self.focus, Field::Start | Field::End);
+        let dur = self.focus == Field::Duration;
         let notes = self.focus == Field::Notes;
+        let replace = (time || dur) && self.time_sel;
         let Some(t) = self.text_field() else {
             return Act::None;
         };
+        if replace {
+            t.clear();
+        }
+        let mut digits = t.chars().filter(|c| c.is_ascii_digit()).count();
         for c in s.chars() {
             if time && !(c.is_ascii_digit() || c == ':' || c == '.') {
+                continue;
+            }
+            if dur && !(c.is_ascii_digit() || c == ':' || c == '.' || c == 'h' || c == 'H') {
                 continue;
             }
             if c == '\n' && !notes {
                 continue;
             }
-            if time && t.len() >= 5 {
-                break;
+            if (time || dur) && c.is_ascii_digit() && digits >= 4 {
+                continue;
+            }
+            if c.is_ascii_digit() {
+                digits += 1;
             }
             t.push(c);
         }
-        if !time {
+        if replace {
+            self.time_sel = false;
+            self.time_err = None;
+        }
+        if !time && !dur {
             self.touched();
         }
         Act::Redraw
     }
 
     pub fn backspace(&mut self, word: bool) -> Act {
-        let time = matches!(self.focus, Field::Start | Field::End);
+        let time = matches!(self.focus, Field::Start | Field::End | Field::Duration);
+        let replace = time && self.time_sel;
         let Some(t) = self.text_field() else {
             return Act::None;
         };
-        if word {
+        if replace {
+            t.clear();
+        } else if word {
             let keep = t.trim_end().rfind(char::is_whitespace).map_or(0, |i| i + 1);
             t.truncate(keep);
         } else {
             t.pop();
+        }
+        if replace {
+            self.time_sel = false;
+            self.time_err = None;
         }
         if !time {
             self.touched();
@@ -505,7 +581,7 @@ impl Form {
     pub fn space(&mut self) -> Act {
         match self.focus {
             Field::Title | Field::Where | Field::Notes => self.type_text(" "),
-            Field::Start | Field::End | Field::Day => Act::None,
+            Field::Start | Field::End | Field::Duration | Field::Day => Act::None,
             f => self.activate(f),
         }
     }
@@ -529,6 +605,18 @@ impl Form {
     }
 
     pub fn escape(&mut self) -> Act {
+        if matches!(self.focus, Field::Start | Field::End | Field::Duration) {
+            let committed = match self.focus {
+                Field::Start => hm(self.start),
+                Field::End => hm(self.end % DAY_MIN),
+                _ => hm(self.end.saturating_sub(self.start)),
+            };
+            if self.buf != committed {
+                self.time_err = None;
+                self.load_buf();
+                return Act::Redraw;
+            }
+        }
         if self.confirm {
             self.confirm = false;
             self.focus = Field::Delete;
@@ -562,6 +650,9 @@ impl Form {
         match self.focus {
             Field::Day => self.step(Field::Day, dir),
             Field::Start | Field::End if vertical => self.step(self.focus, dir),
+            Field::Start | Field::End | Field::Duration => {
+                self.commit_buf();
+            }
             Field::Calendar if vertical => {
                 let list = self.choices();
                 if let Some(p) = list.iter().position(|&i| self.calendars[i].id == self.cal) {
@@ -700,11 +791,10 @@ impl Form {
         if self.end_bad() {
             return "Ends before it starts".into();
         }
-        let d = duration(self.start, self.end);
         match self.end.saturating_sub(1) / DAY_MIN {
-            0 => d,
-            1 => format!("{d}, next day"),
-            n => format!("{d}, +{n} days"),
+            0 => String::new(),
+            1 => "next day".into(),
+            n => format!("+{n} days"),
         }
     }
 
@@ -1097,7 +1187,15 @@ impl Form {
                     c,
                 );
                 if editing {
-                    k.caret(VAL_X + gfx.measure(Font::Body, &s), y);
+                    let tw = gfx.measure(Font::Body, &s);
+                    if self.time_sel {
+                        k.prims.push(Prim::Fill(
+                            rect(VAL_X, y + 6.0, VAL_X + tw + 2.0, y + 26.0),
+                            2.0,
+                            white(0.24),
+                        ));
+                    }
+                    k.caret(VAL_X + tw, y);
                 }
                 if f == Field::End {
                     k.text_right(
@@ -1111,6 +1209,43 @@ impl Form {
                     k.stepper(y, f);
                 }
                 y += 32.0;
+            }
+            {
+                let r = rect(4.0, y, ROW_R, y + 32.0);
+                let editing = typing && self.focus == Field::Duration;
+                k.row_bg(r, Field::Duration, editing, !locked);
+                label(&mut k, y, "Duration");
+                let s = if editing {
+                    self.buf.clone()
+                } else {
+                    duration(self.start, self.end)
+                };
+                let bad = self.end_bad();
+                let c = if bad {
+                    rgb(NOW, 1.0)
+                } else if locked {
+                    static_c
+                } else {
+                    value_c
+                };
+                k.text(rect(VAL_X, y, 200.0, y + 32.0), s.clone(), Font::Body, c);
+                if editing {
+                    let tw = gfx.measure(Font::Body, &s);
+                    if self.time_sel {
+                        k.prims.push(Prim::Fill(
+                            rect(VAL_X, y + 6.0, VAL_X + tw + 2.0, y + 26.0),
+                            2.0,
+                            white(0.24),
+                        ));
+                    }
+                    k.caret(VAL_X + tw, y);
+                }
+                y += 32.0;
+            }
+            if let Some(err) = &self.time_err {
+                y += 2.0;
+                k.para(&mut y, VAL_X, err, rgb(NOW, 1.0));
+                y += 6.0;
             }
             let ov = self.overlaps(others);
             if !ov.is_empty() {
@@ -1428,6 +1563,38 @@ mod tests {
     }
 
     #[test]
+    fn keypad_times_parse() {
+        assert_eq!(parse_time("19"), Some(1140));
+        assert_eq!(parse_time("9"), Some(540));
+        assert_eq!(parse_time("1930"), Some(1170));
+        assert_eq!(parse_time("19:30"), Some(1170));
+        assert_eq!(parse_time("19.30"), Some(1170));
+        assert_eq!(parse_time("00:00"), Some(0));
+        assert_eq!(parse_time("25"), None);
+        assert_eq!(parse_time("1960"), None);
+        assert_eq!(parse_time("123"), Some(83));
+        assert_eq!(
+            parse_time("193"),
+            None,
+            "three digits read as 1:93, invalid"
+        );
+    }
+
+    #[test]
+    fn durations_parse() {
+        assert_eq!(parse_duration("45"), Some(45));
+        assert_eq!(parse_duration("1h"), Some(60));
+        assert_eq!(parse_duration("1h30"), Some(90));
+        assert_eq!(parse_duration("1:30"), Some(90));
+        assert_eq!(parse_duration("1.30"), Some(90));
+        assert_eq!(parse_duration("24:00"), Some(1440));
+        assert_eq!(parse_duration("00:00"), Some(0));
+        assert_eq!(parse_duration("1h60"), None);
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("x"), None);
+    }
+
+    #[test]
     fn next_free_half_hour() {
         let evs = [other(0, 870, 960, "Call"), other(1, 960, 990, "Dentist")];
         assert_eq!(next_free(5, 5, 860, &[]), 870, "14:20 rounds up to 14:30");
@@ -1458,7 +1625,7 @@ mod tests {
         assert_eq!(f.day, 4);
         f.set_start(1430);
         assert_eq!(f.end, 1445, "a bad range keeps at least 15 minutes");
-        assert_eq!(f.end_aux(), "15 min, next day");
+        assert_eq!(f.end_aux(), "next day");
         assert!(!f.end_bad());
     }
 
@@ -1493,7 +1660,80 @@ mod tests {
         f.buf = "0:00".into();
         f.tab(false);
         assert_eq!(f.end, 1440);
-        assert_eq!(f.end_aux(), "7 h 30");
+        assert_eq!(duration(f.start, f.end), "7 h 30");
+    }
+
+    #[test]
+    fn typing_into_starts_replaces_and_commits() {
+        let mut f = Form::new_event(6, 5, 860, &[], cals(), 1);
+        assert_eq!(f.start, 540);
+        f.set_focus(Field::Start);
+        assert_eq!(f.buf, "9:00");
+        assert!(f.time_sel, "the focused value is selected");
+        f.type_text("19");
+        assert_eq!(f.buf, "19", "the first keystroke replaced the value");
+        f.tab(false);
+        assert_eq!(f.start, 1140, "19 commits 19:00");
+        assert_eq!(f.end, 1170, "the length is kept");
+    }
+
+    #[test]
+    fn typed_times_cover_the_acid_cases() {
+        for (input, expected) in [
+            ("9", 540u32),
+            ("1930", 1170),
+            ("19:30", 1170),
+            ("19.30", 1170),
+        ] {
+            let mut f = Form::new_event(6, 5, 860, &[], cals(), 1);
+            f.set_focus(Field::Start);
+            f.type_text(input);
+            f.tab(false);
+            assert_eq!(f.start, expected, "{input}");
+        }
+        let mut f = Form::new_event(6, 5, 860, &[], cals(), 1);
+        f.set_focus(Field::Start);
+        f.type_text("19305");
+        f.tab(false);
+        assert_eq!(f.start, 1170, "a fifth digit is ignored");
+    }
+
+    #[test]
+    fn invalid_time_reverts_and_reports() {
+        for input in ["25", "1960", "", "abc"] {
+            let mut f = Form::new_event(6, 5, 860, &[], cals(), 1);
+            let before = (f.start, f.end);
+            f.set_focus(Field::Start);
+            f.type_text(input);
+            f.tab(false);
+            assert_eq!((f.start, f.end), before, "{input:?} changes nothing");
+            assert!(f.time_err.is_some(), "{input:?} reports an error");
+        }
+    }
+
+    #[test]
+    fn escape_reverts_a_typed_time() {
+        let mut f = Form::new_event(6, 5, 860, &[], cals(), 1);
+        f.set_focus(Field::Start);
+        f.type_text("19");
+        assert_eq!(f.escape(), Act::Redraw);
+        assert_eq!(f.start, 540, "esc commits nothing");
+        assert_eq!(f.buf, "9:00");
+        assert_eq!(f.escape(), Act::Close, "a second esc closes the form");
+    }
+
+    #[test]
+    fn typing_duration_moves_ends_and_keeps_starts() {
+        for (input, expected) in [("45", 585u32), ("1h", 600), ("1h30", 630), ("1:30", 630)] {
+            let mut f = Form::new_event(6, 5, 860, &[], cals(), 1);
+            assert_eq!(f.start, 540);
+            f.set_focus(Field::Duration);
+            assert_eq!(f.buf, "0:30");
+            f.type_text(input);
+            f.tab(false);
+            assert_eq!(f.start, 540, "{input} leaves starts alone");
+            assert_eq!(f.end, expected, "{input}");
+        }
     }
 
     #[test]
