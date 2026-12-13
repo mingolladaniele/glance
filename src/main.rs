@@ -120,6 +120,7 @@ struct App {
     tracking: bool,
     surrogate: Option<u16>,
     pub mail_undo: Option<MailUndo>,
+    mail_src: Option<layout::Rect>,
     sync: sync::Handle,
     started_at: u64,
     start_cursor: POINT,
@@ -323,6 +324,10 @@ impl App {
             }
             self.shape_panel();
         }
+        if self.visible && self.panel.mail_view.is_some() {
+            let (x, y) = self.mail_position(self.mail_src);
+            self.move_panel(x, y);
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -474,6 +479,50 @@ impl App {
             None => layout::centred_on_row(panel, usable, size.1, margin),
         };
         (x, y)
+    }
+
+    fn mail_row_rect(&self, i: usize) -> Option<layout::Rect> {
+        let s = self.dpi / 96.0;
+        let row = self.panel.mail_rows.get(i)?;
+        Some(layout::Rect {
+            left: self.origin.0 + (row.left * s).round() as i32,
+            top: self.origin.1 + (row.top * s).round() as i32,
+            right: self.origin.0 + (row.right * s).round() as i32,
+            bottom: self.origin.1 + (row.bottom * s).round() as i32,
+        })
+    }
+
+    fn mail_position(&self, src: Option<layout::Rect>) -> (i32, i32) {
+        let s = self.dpi / 96.0;
+        let margin = (8.0 * s).round() as i32;
+        let panel = layout::Rect {
+            left: self.origin.0,
+            top: self.origin.1,
+            right: self.origin.0 + self.size.0,
+            bottom: self.origin.1 + self.size.1,
+        };
+        let source = src.unwrap_or(panel);
+        let y = layout::centred_on_row(source, self.place.usable, self.size.1, margin);
+        (self.origin.0, y)
+    }
+
+    fn move_panel(&mut self, x: i32, y: i32) {
+        if (x, y) == self.origin {
+            return;
+        }
+        self.origin = (x, y);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                self.size.0,
+                self.size.1,
+                SWP_NOACTIVATE,
+            );
+        }
+        log(&format!("panel moved to ({x},{y})"));
     }
 
     fn form_place(&mut self) {
@@ -1164,6 +1213,7 @@ impl App {
             return;
         };
         let live = self.panel.store.is_live();
+        self.mail_src = self.mail_row_rect(i);
         let id = m.id.clone().filter(|_| live).unwrap_or_default();
         self.panel.mail_sel = Some(i);
         self.panel.mail_error = None;
@@ -1192,8 +1242,11 @@ impl App {
     fn close_mail_view(&mut self) {
         if self.panel.mail_view.take().is_some() {
             self.panel.scroll = 0.0;
+            self.mail_src = None;
             log("mail view closed");
             self.update();
+            let (x, y) = self.place.pos(self.size, self.dpi);
+            self.move_panel(x, y);
         }
     }
 
@@ -1781,6 +1834,7 @@ fn main() {
             tracking: false,
             surrogate: None,
             mail_undo: None,
+            mail_src: None,
             sync: sync::start(hwnd),
             started_at: GetTickCount64(),
             start_cursor: {

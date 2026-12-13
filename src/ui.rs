@@ -638,6 +638,7 @@ pub struct Panel {
     pub limit: Option<f32>,
     pub event_rows: Vec<D2D_RECT_F>,
     pub add_row: Option<D2D_RECT_F>,
+    pub mail_rows: Vec<D2D_RECT_F>,
     pub mail_sel: Option<usize>,
     pub mail_error: Option<String>,
     pub mail_view: Option<MailOpen>,
@@ -939,6 +940,7 @@ impl Panel {
         self.hits.clear();
         self.event_rows.clear();
         self.add_row = None;
+        self.mail_rows.clear();
         self.in_content = false;
         if self.mail_view.is_some() {
             self.build_mail_view(gfx);
@@ -1269,6 +1271,7 @@ impl Panel {
                 self.prims.push(Prim::Fill(row, 4.0, HOVER));
             }
             self.hit(row, Hit::Mail(i));
+            self.mail_rows.push(row);
             self.text(
                 rect(16.0, y + 6.0, RIGHT - 96.0, y + 26.0),
                 m.from.clone(),
