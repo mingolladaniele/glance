@@ -121,6 +121,7 @@ struct App {
     surrogate: Option<u16>,
     pub mail_undo: Option<MailUndo>,
     mail_src: Option<layout::Rect>,
+    draft: Option<Draft>,
     sync: sync::Handle,
     started_at: u64,
     start_cursor: POINT,
@@ -133,6 +134,20 @@ struct MailUndo {
     index: usize,
     mail: Mail,
     id: String,
+}
+
+/// What an event form was holding when the panel hid without saving it.
+/// Memory only: quitting the app or waiting past DRAFT_MS drops it.
+struct Draft {
+    form: Form,
+    src: Option<(i32, usize)>,
+    at: u64,
+}
+
+const DRAFT_MS: u64 = 15 * 60 * 1000;
+
+fn draft_fresh(age_ms: u64) -> bool {
+    age_ms < DRAFT_MS
 }
 
 thread_local! {
@@ -417,18 +432,17 @@ impl App {
     }
 
     fn close_form(&mut self, focus_main: bool) {
-        if self.fw.form.take().is_none() {
+        if self.fw.form.is_none() {
+            self.draft = None;
             return;
         }
-        self.panel.sel = None;
-        self.fw.src = None;
-        unsafe {
-            if focus_main && self.visible {
+        self.draft = None;
+        self.drop_form();
+        if focus_main && self.visible {
+            unsafe {
                 let _ = SetForegroundWindow(self.hwnd);
             }
-            let _ = ShowWindow(self.fw.hwnd, SW_HIDE);
         }
-        log("event form closed");
         if self.visible {
             self.panel.build(&self.gfx);
             self.shape_panel();
@@ -436,6 +450,55 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
+    }
+
+    fn drop_form(&mut self) {
+        self.fw.form = None;
+        self.fw.src = None;
+        self.fw.mouse = None;
+        self.panel.sel = None;
+        unsafe {
+            let _ = ShowWindow(self.fw.hwnd, SW_HIDE);
+        }
+        log("event form closed");
+    }
+
+    fn stash_form(&mut self) {
+        let Some(form) = self.fw.form.take() else {
+            self.draft = None;
+            return;
+        };
+        if !form.dirty {
+            self.draft = None;
+            return;
+        }
+        self.draft = Some(Draft {
+            src: self.fw.src,
+            form,
+            at: unsafe { GetTickCount64() },
+        });
+        log("event form draft kept");
+    }
+
+    fn restore_draft(&mut self) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        let age = unsafe { GetTickCount64() }.saturating_sub(draft.at);
+        if !draft_fresh(age) {
+            log("event form draft expired");
+            return;
+        }
+        if self.fw.form.is_some() {
+            return;
+        }
+        self.fw.src = draft.src;
+        let day = draft.form.day;
+        let chars = draft.form.title.chars().count();
+        log(&format!(
+            "event form draft restored: day={day} title_chars={chars} age={age} ms"
+        ));
+        self.open_form(draft.form);
     }
 
     fn form_size(&mut self) -> Option<(i32, i32)> {
@@ -844,6 +907,7 @@ impl App {
         p.mail_sel = None;
         p.mail_error = None;
         self.mail_undo = None;
+        self.mail_src = None;
         self.sync.send(sync::Cmd::Opened);
         unsafe {
             let icon = match icon_rect(self.hwnd) {
@@ -917,6 +981,7 @@ impl App {
                 SetTimer(Some(self.hwnd), TIMER_LEAVE, 100, None);
             }
         }
+        self.restore_draft();
     }
 
     fn pin(&mut self) {
@@ -966,7 +1031,10 @@ impl App {
         if !self.visible {
             return;
         }
-        self.close_form(false);
+        if self.fw.form.is_some() {
+            self.stash_form();
+            self.drop_form();
+        }
         self.visible = false;
         self.pinned = false;
         self.hidden_at = unsafe { GetTickCount64() };
@@ -1835,6 +1903,7 @@ fn main() {
             surrogate: None,
             mail_undo: None,
             mail_src: None,
+            draft: None,
             sync: sync::start(hwnd),
             started_at: GetTickCount64(),
             start_cursor: {
@@ -1878,5 +1947,18 @@ mod tests {
         assert_eq!(form_away(true, None), Away::Close);
         assert_eq!(form_away(false, Some(Hit::Event(2))), Away::None);
         assert_eq!(form_away(false, Some(Hit::AddEvent)), Away::None);
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn draft_expires_after_fifteen_minutes() {
+        assert!(draft_fresh(0));
+        assert!(draft_fresh(DRAFT_MS - 1));
+        assert!(!draft_fresh(DRAFT_MS));
+        assert!(!draft_fresh(DRAFT_MS * 3));
     }
 }
