@@ -13,6 +13,7 @@ Glance shows today's events, tasks and mails to reply to in one small panel next
 - Hover or click the tray icon to open the panel. Arrow keys change day, T goes back to today.
 - Click a task circle to complete it, type in "Add task" to add one. Type the priority in the task name (`call the plumber p1`) and it goes to Todoist as P1, the token stays out of the title.
 - Click an event to open the form next to the panel: title, day, start, duration (`45` or `1h30`), all day, calendar, place, notes. Save creates or changes it in Google Calendar, Delete asks once and the confirmation is in the form. Click away to leave without saving; Open in Google Calendar sits at the bottom of the form.
+- Hover a mail to reply, archive or open it in Gmail; archive only hides it in Glance. Click a task row to open that task in Todoist.
 - Right click the tray icon for Connect Google, the config file, Start at login and Quit.
 
 ## Install
