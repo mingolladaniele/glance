@@ -39,7 +39,8 @@ pub enum Cmd {
         day: i32,
         priority: u8,
     },
-    Dismiss(String),
+    Archive(String),
+    OpenMail(String),
     Connect,
     Connected(Result<String, String>),
     Save(EventWrite),
@@ -65,10 +66,36 @@ pub struct EventWrite {
 
 #[derive(Debug, PartialEq)]
 pub enum Reply {
-    Saved { seq: u64, day: i32 },
-    Deleted { seq: u64 },
-    Failed { seq: u64, err: WriteErr },
-    Rule { seq: u64, text: String },
+    Saved {
+        seq: u64,
+        day: i32,
+    },
+    Deleted {
+        seq: u64,
+    },
+    Failed {
+        seq: u64,
+        err: WriteErr,
+    },
+    Rule {
+        seq: u64,
+        text: String,
+    },
+    Archived {
+        id: String,
+    },
+    ArchiveFailed {
+        id: String,
+        err: WriteErr,
+    },
+    Mail {
+        id: String,
+        detail: data::MailDetail,
+    },
+    MailFailed {
+        id: String,
+        err: WriteErr,
+    },
 }
 
 pub struct Handle {
@@ -96,6 +123,18 @@ impl Handle {
 
 fn token_path() -> PathBuf {
     app_dir().join("google.token")
+}
+
+fn log_net_failed(what: &str, id: &str, e: &NetErr) {
+    match e {
+        NetErr::Status(code, body) => {
+            let body: String = body.chars().take(600).collect();
+            log(&format!(
+                "{what} failed: HTTP {code} message {id} body={body}"
+            ));
+        }
+        other => log(&format!("{what} failed: {other} message {id}")),
+    }
 }
 
 fn cache_path() -> PathBuf {
@@ -295,14 +334,8 @@ impl Worker {
                 day,
                 priority,
             } => self.add_task(title, day, priority),
-            Cmd::Dismiss(id) => {
-                self.snap.dismissed.push(id);
-                let n = self.snap.dismissed.len();
-                if n > MAX_DISMISSED {
-                    self.snap.dismissed.drain(..n - MAX_DISMISSED);
-                }
-                self.save_cache();
-            }
+            Cmd::Archive(id) => self.archive_mail(id),
+            Cmd::OpenMail(id) => self.open_mail(id),
             Cmd::Connect => self.connect(),
             Cmd::Connected(Ok(rt)) => {
                 self.connecting = false;
@@ -708,6 +741,13 @@ impl Worker {
                     mails.len(),
                     t0.elapsed().as_millis()
                 ));
+                let n = self.snap.dismissed.len();
+                self.snap
+                    .dismissed
+                    .retain(|id| !mails.iter().any(|m| &m.id == id));
+                if self.snap.dismissed.len() != n {
+                    log("gmail: dropped stale local archive marks");
+                }
                 self.snap.mails = mails;
                 self.snap.mails_loaded = true;
                 self.snap.mail_note = None;
@@ -739,6 +779,94 @@ impl Worker {
             out.push(google::parse_message(&text, &email)?);
         }
         Ok(out)
+    }
+
+    fn trim_dismissed(&mut self) {
+        let n = self.snap.dismissed.len();
+        if n > MAX_DISMISSED {
+            self.snap.dismissed.drain(..n - MAX_DISMISSED);
+        }
+    }
+
+    fn archive_mail(&mut self, id: String) {
+        if !self.google_ready() {
+            log("gmail archive skipped: google not connected");
+            self.reply(Reply::ArchiveFailed {
+                id,
+                err: WriteErr::Reconnect,
+            });
+            return;
+        }
+        let t0 = Instant::now();
+        match self.archive_request(&id) {
+            Ok(()) => {
+                log(&format!(
+                    "gmail archive ok: message {id} in {} ms",
+                    t0.elapsed().as_millis()
+                ));
+                self.snap.mails.retain(|m| m.id != id);
+                self.snap.dismissed.retain(|d| d != &id);
+                self.trim_dismissed();
+                self.save_cache();
+                self.publish();
+                self.reply(Reply::Archived { id });
+            }
+            Err(e) => {
+                log_net_failed("gmail archive", &id, &e);
+                self.reply(Reply::ArchiveFailed {
+                    id,
+                    err: self.classify(&e),
+                });
+            }
+        }
+    }
+
+    fn archive_request(&mut self, id: &str) -> Result<(), NetErr> {
+        for attempt in 0..2 {
+            let token = self.access_token()?;
+            match google::archive_message(&self.agent, &token, id) {
+                Err(NetErr::Status(401, _)) if attempt == 0 && !self.revoked => self.access = None,
+                r => return r,
+            }
+        }
+        Err(NetErr::Status(401, String::new()))
+    }
+
+    fn open_mail(&mut self, id: String) {
+        if !self.google_ready() {
+            self.reply(Reply::MailFailed {
+                id,
+                err: WriteErr::Reconnect,
+            });
+            return;
+        }
+        if self.snap.email.is_empty() {
+            if let Ok(e) = self
+                .gget(&google::profile_url(), &[])
+                .and_then(|t| google::parse_profile(&t))
+            {
+                self.snap.email = e;
+            }
+        }
+        let detail = self
+            .gget(&google::message_url(&id), &[("format", "full")])
+            .and_then(|t| google::parse_detail(&t, &self.snap.email, &utc_to_local));
+        match detail {
+            Ok(detail) => {
+                log(&format!(
+                    "gmail message {id} opened: {} chars of body",
+                    detail.body.chars().count()
+                ));
+                self.reply(Reply::Mail { id, detail });
+            }
+            Err(e) => {
+                log_net_failed("gmail message open", &id, &e);
+                self.reply(Reply::MailFailed {
+                    id,
+                    err: self.classify(&e),
+                });
+            }
+        }
     }
 
     fn close_task(&mut self, id: String) {

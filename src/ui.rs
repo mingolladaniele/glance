@@ -87,6 +87,9 @@ pub enum Hit {
     Reply(usize),
     Archive(usize),
     Open(usize),
+    MailBack,
+    MailGmail,
+    MailLink(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -635,10 +638,47 @@ pub struct Panel {
     pub limit: Option<f32>,
     pub event_rows: Vec<D2D_RECT_F>,
     pub add_row: Option<D2D_RECT_F>,
+    pub mail_sel: Option<usize>,
+    pub mail_error: Option<String>,
+    pub mail_view: Option<MailOpen>,
     content_h: f32,
     prims: Vec<Prim>,
     hits: Vec<(D2D_RECT_F, Hit, bool)>,
     in_content: bool,
+}
+
+/// The opened message inside the panel: subject, sender, date, body and links.
+#[derive(Clone, Default)]
+pub struct MailOpen {
+    pub id: String,
+    pub from: String,
+    pub subject: String,
+    pub date: String,
+    pub body: String,
+    pub link: String,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+pub fn urls_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let t = word.trim_matches(|c: char| "()[]<>{}\"'`".contains(c));
+        let Some(p) = t.find("https://").or_else(|| t.find("http://")) else {
+            continue;
+        };
+        let u = t[p..].trim_end_matches(|c: char| ".,;:!?\"'>])".contains(c));
+        if u.len() < 12 || !u.contains('.') {
+            continue;
+        }
+        if !out.iter().any(|x| x == u) {
+            out.push(u.to_string());
+        }
+        if out.len() == 5 {
+            break;
+        }
+    }
+    out
 }
 
 fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -713,6 +753,10 @@ impl Panel {
         });
     }
 
+    fn para(&mut self, r: D2D_RECT_F, s: impl Into<String>, f: Font, c: Color) {
+        self.prims.push(Prim::Para(r, s.into(), f, c));
+    }
+
     fn icon_button(&mut self, r: D2D_RECT_F, ic: Ic, size: f32, h: Hit, idle: Color, bg: Color) {
         let on = self.hov(&r);
         if on {
@@ -762,12 +806,144 @@ impl Panel {
         *y += 17.0;
     }
 
+    fn build_mail_view(&mut self, gfx: &Gfx) {
+        let Some(v) = self.mail_view.take() else {
+            return;
+        };
+        self.in_content = false;
+        let back = rect(4.0, 6.0, 104.0, 36.0);
+        let on = self.hov(&back);
+        if on {
+            self.prims.push(Prim::Fill(back, 4.0, HOVER));
+        }
+        self.prims.push(Prim::Icon(
+            Ic::Prev,
+            20.0,
+            14.0,
+            if on { TEXT } else { TEXT2 },
+        ));
+        self.text(
+            rect(38.0, 6.0, 104.0, 36.0),
+            "Back",
+            Font::Small,
+            if on { TEXT } else { TEXT2 },
+        );
+        self.hit(back, Hit::MailBack);
+
+        let label = "Open in Gmail";
+        let w = gfx.measure(Font::Small, label);
+        let gmail = rect(RIGHT - w - 12.0, 6.0, RIGHT, 36.0);
+        let on = self.hov(&gmail);
+        if on {
+            self.prims.push(Prim::Fill(gmail, 4.0, HOVER));
+        }
+        self.text(
+            rect(gmail.left, 6.0, RIGHT, 36.0),
+            label,
+            Font::Small,
+            if on { TEXT } else { TEXT2 },
+        );
+        self.hit(gmail, Hit::MailGmail);
+
+        self.in_content = true;
+        self.prims.push(Prim::Clip(true));
+        let width = RIGHT - 16.0;
+        let mut y = HEAD_H - self.scroll;
+        let sh = gfx.para_height(Font::BodyBold, &v.subject, width);
+        self.para(
+            rect(16.0, y, RIGHT, y + sh),
+            v.subject.clone(),
+            Font::BodyBold,
+            TEXT,
+        );
+        y += sh + 8.0;
+        if !v.from.is_empty() {
+            self.text(
+                rect(16.0, y, RIGHT, y + 20.0),
+                v.from.clone(),
+                Font::Small,
+                TEXT2,
+            );
+            y += 18.0;
+        }
+        if !v.date.is_empty() {
+            self.text(
+                rect(16.0, y, RIGHT, y + 18.0),
+                v.date.clone(),
+                Font::Tiny,
+                TEXT3,
+            );
+            y += 18.0;
+        }
+        y += 6.0;
+        self.prims.push(Prim::Line(16.0, RIGHT, y, STROKE));
+        y += 12.0;
+        if v.loading {
+            self.empty(&mut y, "Loading message…");
+        } else if let Some(err) = &v.error {
+            self.empty(&mut y, err);
+        } else {
+            let body = if v.body.trim().is_empty() {
+                "(no text body)".to_string()
+            } else {
+                v.body.clone()
+            };
+            let bh = gfx.para_height(Font::Body, &body, width);
+            self.para(
+                rect(16.0, y, RIGHT, y + bh),
+                body.clone(),
+                Font::Body,
+                TEXT2,
+            );
+            y += bh + 14.0;
+            let links = urls_in(&body);
+            if !links.is_empty() {
+                self.section(&mut y, "Links", false);
+                for (k, link) in links.iter().enumerate() {
+                    let row = rect(4.0, y, 356.0, y + 28.0);
+                    if self.hov(&row) {
+                        self.prims.push(Prim::Fill(row, 4.0, HOVER));
+                    }
+                    self.prims.push(Prim::Icon(Ic::Open, 16.0, y + 7.0, TEXT3));
+                    let mut shown = link.clone();
+                    while gfx.measure(Font::Sub, &shown) > RIGHT - 46.0 && shown.chars().count() > 4
+                    {
+                        shown.pop();
+                    }
+                    if shown != *link {
+                        shown.push('…');
+                    }
+                    self.text(
+                        rect(40.0, y + 4.0, RIGHT, y + 26.0),
+                        shown,
+                        Font::Sub,
+                        rgb(ACCENT, 1.0),
+                    );
+                    self.hit(row, Hit::MailLink(k));
+                    y += 28.0;
+                }
+            }
+        }
+        y += 8.0;
+        self.prims.push(Prim::Clip(false));
+        self.content_h = y + self.scroll - HEAD_H;
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+        self.height = (HEAD_H + self.content_h)
+            .clamp(HEAD_H * 3.0, self.max_h())
+            .ceil();
+        self.mail_view = Some(v);
+    }
+
     pub fn build(&mut self, gfx: &Gfx) {
         self.prims.clear();
         self.hits.clear();
         self.event_rows.clear();
         self.add_row = None;
         self.in_content = false;
+        if self.mail_view.is_some() {
+            self.build_mail_view(gfx);
+            return;
+        }
         let is_today = self.day == self.today;
 
         let tw = gfx.measure(Font::Small, "Today") + 16.0;
@@ -1074,11 +1250,22 @@ impl Panel {
         } else if self.store.mails.is_empty() {
             self.empty(&mut y, "Nothing to reply to.");
         }
+        if let Some(err) = self.mail_error.clone() {
+            self.text(
+                rect(16.0, y + 2.0, RIGHT, y + 20.0),
+                err,
+                Font::Sub,
+                rgb(NOW, 1.0),
+            );
+            y += 24.0;
+        }
         let mails = std::mem::take(&mut self.store.mails);
         for (i, m) in mails.iter().enumerate() {
             let row = rect(4.0, y, 356.0, y + 50.0);
             let on = self.hov(&row);
-            if on {
+            if self.mail_sel == Some(i) {
+                self.prims.push(Prim::Fill(row, 4.0, PRESS));
+            } else if on {
                 self.prims.push(Prim::Fill(row, 4.0, HOVER));
             }
             self.hit(row, Hit::Mail(i));
@@ -1118,5 +1305,36 @@ impl Panel {
         self.prims.push(Prim::Clip(false));
         self.content_h = y + self.scroll - HEAD_H;
         self.height = (HEAD_H + self.content_h).min(self.max_h()).ceil();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::urls_in;
+
+    #[test]
+    fn urls_from_a_plain_body() {
+        let body = "See https://example.com/contract and (http://a.io/x).\n\
+                    Mail me at ana@example.com, not example.com and \
+                    https://example.com/contract again.";
+        assert_eq!(
+            urls_in(body),
+            vec![
+                "https://example.com/contract".to_string(),
+                "http://a.io/x".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn urls_stay_within_reason() {
+        assert!(urls_in("no links here").is_empty());
+        assert!(urls_in("http://").is_empty());
+        let many: String = (0..9).map(|i| format!("https://e{i}.com/a ")).collect();
+        assert_eq!(urls_in(&many).len(), 5);
+        assert_eq!(
+            urls_in("<https://example.com/a>"),
+            vec!["https://example.com/a"]
+        );
     }
 }

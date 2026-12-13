@@ -13,7 +13,7 @@ Glance shows today's events, tasks and mails to reply to in one small panel next
 - Hover or click the tray icon to open the panel. Arrow keys change day, T goes back to today.
 - Click a task circle to complete it, type in "Add task" to add one. Type the priority in the task name (`call the plumber p1`) and it goes to Todoist as P1, the token stays out of the title.
 - Click an event to open the form next to the panel: title, day, start, duration (`45` or `1h30`), all day, calendar, place, notes. Save creates or changes it in Google Calendar, Delete asks once and the confirmation is in the form. Click away to leave without saving; Open in Google Calendar sits at the bottom of the form.
-- Hover a mail to reply, archive or open it in Gmail; archive only hides it in Glance. Click a task row to open that task in Todoist.
+- Hover a mail from the panel or double click it to read it: subject, sender, date, the text and its links. Back (or Esc) returns to the list, Open in Gmail opens the thread, Enter on a selected row opens it too. Hover a mail to reply or archive it: archive removes the mail from the Gmail inbox, and if Gmail refuses the mail stays in the list with the reason. Click a task row to open that task in Todoist.
 - Right click the tray icon for Connect Google, the config file, Start at login and Quit.
 
 ## Install
@@ -46,10 +46,10 @@ cargo test
 3. In Clients, create a "Desktop app" client and copy the client ID and secret.
 4. In Todoist, Settings > Integrations > Developer, copy the API token.
 5. Right click the tray icon, "Open config file", paste `todoist_token`, `google_client_id` and `google_client_secret`, save.
-6. Right click the tray icon, "Connect Google", allow Calendar and Gmail (click Continue on the "Google hasn't verified this app" page). If you connected Google before 1.1.0, connect again from the tray menu: writing events needs the wider calendar scope.
+6. Right click the tray icon, "Connect Google", allow Calendar and Gmail (click Continue on the "Google hasn't verified this app" page). If you connected Google before 1.1.0, connect again from the tray menu: writing events needs the wider calendar scope, and archiving mail needs the Gmail modify scope.
 
 In Testing mode Google expires the sign-in after 7 days and the panel asks you to reconnect. Publishing the app in Audience avoids that.
 
-Privacy: the calendar list is read-only, calendar events are read and written so the form can create and edit them, Gmail is read-only. OAuth with PKCE on a loopback port, refresh token and data cache encrypted with DPAPI in `%APPDATA%\Glance`. Archive in Glance only hides a mail locally.
+Privacy: the calendar list is read-only, calendar events are read and written so the form can create and edit them, Gmail is read and its labels can be changed so a mail can be archived. OAuth with PKCE on a loopback port, refresh token and data cache encrypted with DPAPI in `%APPDATA%\Glance`. Glance never sends mail.
 
 License: MIT

@@ -27,8 +27,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT, RGN_OR, SetWindowRgn,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_OR,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -57,16 +57,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
     GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MF_CHECKED,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, HWND_TOPMOST, IDC_ARROW, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::data::Task;
+use crate::data::{Mail, Task};
 use crate::form::{Act, Form, Other, Status, FORM_W};
+use crate::google::WriteErr;
 use crate::sys::{log, qpc, qpc_ms};
 use crate::ui::{rect, Gfx, Hit, Panel, Sel, HEAD_H, WIDTH};
 
@@ -120,10 +121,19 @@ struct App {
     size: (i32, i32),
     tracking: bool,
     surrogate: Option<u16>,
+    pub mail_undo: Option<MailUndo>,
     sync: sync::Handle,
     started_at: u64,
     start_cursor: POINT,
     cursor_moved: bool,
+}
+
+/// A mail removed optimistically by the archive icon, kept so that a failed
+/// Gmail call can put it back exactly where it was.
+struct MailUndo {
+    index: usize,
+    mail: Mail,
+    id: String,
 }
 
 thread_local! {
@@ -501,9 +511,8 @@ impl App {
         fw.size = size;
         let hwnd = fw.hwnd;
         let pos = fw.pos;
-        let visible = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool()
-        };
+        let visible =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() };
         if moved || !visible {
             unsafe {
                 let _ = SetWindowPos(
@@ -539,7 +548,14 @@ impl App {
     fn shape_panel(&self) {
         let radius = corner_radius(self.dpi);
         let round_left = self.fw.form.is_none();
-        apply_region(self.hwnd, self.size.0, self.size.1, radius, round_left, true);
+        apply_region(
+            self.hwnd,
+            self.size.0,
+            self.size.1,
+            radius,
+            round_left,
+            true,
+        );
     }
 
     fn shape_form(&self) {
@@ -632,6 +648,9 @@ impl App {
 
     fn replies(&mut self) {
         for r in self.sync.replies() {
+            if self.mail_reply(&r) {
+                continue;
+            }
             let Some(f) = self.fw.form.as_mut() else {
                 continue;
             };
@@ -658,6 +677,59 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn mail_reply(&mut self, r: &sync::Reply) -> bool {
+        match r {
+            sync::Reply::Archived { id } => {
+                self.mail_undo = None;
+                self.panel.mail_error = None;
+                log(&format!("mail archived in Gmail: {id}"));
+                self.update();
+                true
+            }
+            sync::Reply::ArchiveFailed { id, err } => {
+                log(&format!("mail archive failed: {err:?}"));
+                if !self.mail_undo.as_ref().is_some_and(|u| u.id == *id) {
+                    return true;
+                }
+                let Some(u) = self.mail_undo.take() else {
+                    return true;
+                };
+                let at = u.index.min(self.panel.store.mails.len());
+                self.panel.store.mails.insert(at, u.mail);
+                self.panel.mail_error = Some(archive_err(*err).to_string());
+                self.update();
+                true
+            }
+            sync::Reply::Mail { id, detail } => {
+                if let Some(v) = self.panel.mail_view.as_mut().filter(|v| v.id == *id) {
+                    v.from = detail.from.clone();
+                    v.subject = detail.subject.clone();
+                    v.date = detail.date.clone();
+                    v.body = detail.body.clone();
+                    v.link = detail.link.clone();
+                    v.loading = false;
+                    v.error = None;
+                    log(&format!(
+                        "mail shown in the panel: {} chars",
+                        detail.body.chars().count()
+                    ));
+                    self.update();
+                }
+                true
+            }
+            sync::Reply::MailFailed { id, err } => {
+                log(&format!("mail open failed: {err:?}"));
+                if let Some(v) = self.panel.mail_view.as_mut().filter(|v| v.id == *id) {
+                    v.loading = false;
+                    v.error = Some(mail_err(*err).to_string());
+                    self.update();
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -721,6 +793,10 @@ impl App {
         p.focus = false;
         p.mouse = None;
         p.fading.clear();
+        p.mail_view = None;
+        p.mail_sel = None;
+        p.mail_error = None;
+        self.mail_undo = None;
         self.sync.send(sync::Cmd::Opened);
         unsafe {
             let icon = match icon_rect(self.hwnd) {
@@ -967,11 +1043,40 @@ impl App {
             Some(Hit::Archive(i)) => {
                 if i < p.store.mails.len() {
                     let m = p.store.mails.remove(i);
-                    log("mail hidden from the panel");
-                    if let Some(id) = m.id {
-                        p.store.dismiss(&id);
-                        self.sync.send(sync::Cmd::Dismiss(id));
+                    p.mail_sel = None;
+                    p.mail_error = None;
+                    log("mail archive requested");
+                    match m.id.clone().filter(|_| p.store.is_live()) {
+                        Some(id) => {
+                            self.mail_undo = Some(MailUndo {
+                                index: i,
+                                mail: m,
+                                id: id.clone(),
+                            });
+                            self.sync.send(sync::Cmd::Archive(id));
+                        }
+                        None => log("mail hidden from the panel (sample data)"),
                     }
+                }
+            }
+            Some(Hit::Mail(i)) => {
+                p.mail_sel = Some(i);
+                log("mail row selected");
+            }
+            Some(Hit::MailBack) => self.close_mail_view(),
+            Some(Hit::MailGmail) => match p.mail_view.as_ref().map(|v| v.link.clone()) {
+                Some(link) if !link.is_empty() => sys::open_url(&link),
+                _ => log("mail has no link (sample data)"),
+            },
+            Some(Hit::MailLink(k)) => {
+                let link = p
+                    .mail_view
+                    .as_ref()
+                    .map(|v| ui::urls_in(&v.body))
+                    .and_then(|links| links.get(k).cloned());
+                match link {
+                    Some(link) => sys::open_url(&link),
+                    None => log("mail link vanished"),
                 }
             }
             Some(Hit::Reply(i) | Hit::Open(i)) => {
@@ -1048,6 +1153,52 @@ impl App {
             });
     }
 
+    fn double_click(&mut self, pos: (f32, f32)) {
+        let hit = self.panel.hits_at(Some(pos)).last().copied();
+        log(&format!("double click on {hit:?}"));
+        if let Some(Hit::Mail(i)) = hit {
+            self.open_mail(i);
+        }
+    }
+
+    fn open_mail(&mut self, i: usize) {
+        let Some(m) = self.panel.store.mails.get(i).cloned() else {
+            return;
+        };
+        let live = self.panel.store.is_live();
+        let id = m.id.clone().filter(|_| live).unwrap_or_default();
+        self.panel.mail_sel = Some(i);
+        self.panel.mail_error = None;
+        self.panel.scroll = 0.0;
+        self.panel.mail_view = Some(ui::MailOpen {
+            id: id.clone(),
+            from: m.from.clone(),
+            subject: m.subject.clone(),
+            date: String::new(),
+            body: if live {
+                String::new()
+            } else {
+                "Sample data: connect Google to read the real message.".to_string()
+            },
+            link: m.link.clone().unwrap_or_default(),
+            loading: !id.is_empty(),
+            error: None,
+        });
+        log("mail opened in the panel");
+        if !id.is_empty() {
+            self.sync.send(sync::Cmd::OpenMail(id));
+        }
+        self.update();
+    }
+
+    fn close_mail_view(&mut self) {
+        if self.panel.mail_view.take().is_some() {
+            self.panel.scroll = 0.0;
+            log("mail view closed");
+            self.update();
+        }
+    }
+
     fn char(&mut self, c: u16) {
         if !self.panel.focus {
             return;
@@ -1072,12 +1223,31 @@ impl App {
         if vk == VK_ESCAPE.0 {
             if self.fw.form.is_some() {
                 self.close_form(false);
+            } else if self.panel.mail_view.is_some() {
+                self.close_mail_view();
             } else {
                 self.hide();
             }
             return;
         }
         if self.panel.focus {
+            return;
+        }
+        if self.panel.mail_view.is_some() {
+            match vk {
+                v if v == VK_DOWN.0 => self.panel.scroll += 48.0,
+                v if v == VK_UP.0 => self.panel.scroll -= 48.0,
+                v if v == VK_RETURN.0 => return,
+                _ => return,
+            }
+            self.panel.scroll = self.panel.scroll.clamp(0.0, self.panel.max_scroll());
+            self.update();
+            return;
+        }
+        if vk == VK_RETURN.0 {
+            if let Some(i) = self.panel.mail_sel {
+                self.open_mail(i);
+            }
             return;
         }
         let p = &self.panel;
@@ -1088,6 +1258,24 @@ impl App {
             _ => return,
         }
         self.update();
+    }
+}
+
+fn archive_err(e: WriteErr) -> &'static str {
+    match e {
+        WriteErr::Offline => "Not archived: no connection. Mail kept.",
+        WriteErr::Scope => "Not archived: reconnect Google to allow Gmail changes.",
+        WriteErr::Reconnect => "Not archived: Google sign-in expired. Reconnect Google.",
+        WriteErr::Api => "Not archived: Gmail refused the request. Mail kept.",
+    }
+}
+
+fn mail_err(e: WriteErr) -> &'static str {
+    match e {
+        WriteErr::Offline => "No connection. Try again.",
+        WriteErr::Scope => "Reconnect Google to read the message.",
+        WriteErr::Reconnect => "Google sign-in expired. Reconnect Google.",
+        WriteErr::Api => "Gmail could not load this message.",
     }
 }
 
@@ -1288,6 +1476,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.pin();
             a.click(pos);
         })),
+        WM_LBUTTONDBLCLK => handled(with_app(|a| {
+            let pos = a.mouse(lp);
+            a.pin();
+            a.double_click(pos);
+        })),
         WM_MOUSEWHEEL => handled(with_app(|a| {
             let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
             let max = a.panel.max_scroll();
@@ -1430,6 +1623,13 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 a.form_act(act);
             }
         })),
+        WM_LBUTTONDBLCLK => handled(with_app(|a| {
+            let pos = a.form_mouse(lp);
+            a.fw.mouse = Some(pos);
+            if let Some(act) = a.fw.form.as_mut().map(|f| f.click(pos)) {
+                a.form_act(act);
+            }
+        })),
         WM_MOUSEWHEEL => handled(with_app(|a| {
             let delta = ((wp.0 >> 16) & 0xffff) as i16;
             let s = a.dpi / 96.0;
@@ -1499,6 +1699,7 @@ fn main() {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -1591,6 +1792,7 @@ fn main() {
             size: (360, (HEAD_H as i32) * 4),
             tracking: false,
             surrogate: None,
+            mail_undo: None,
             sync: sync::start(hwnd),
             started_at: GetTickCount64(),
             start_cursor: {

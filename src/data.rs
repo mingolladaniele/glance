@@ -142,6 +142,15 @@ pub struct LiveMail {
     pub unread: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct MailDetail {
+    pub from: String,
+    pub subject: String,
+    pub date: String,
+    pub body: String,
+    pub link: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Snapshot {
     pub mock: bool,
@@ -364,12 +373,6 @@ impl Store {
             .and_then(|s| s.tasks.iter_mut().find(|t| t.id == id))
         {
             t.done = true;
-        }
-    }
-
-    pub fn dismiss(&mut self, id: &str) {
-        if let Some(s) = self.live.as_mut() {
-            s.dismissed.push(id.to_string());
         }
     }
 

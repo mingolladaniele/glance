@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::data::{parse_date, parse_rfc3339, EventMeta, LiveEvent, LiveMail};
+use crate::data::{parse_date, parse_rfc3339, EventMeta, LiveEvent, LiveMail, MailDetail};
 use crate::net::{call, parse, Body, NetErr};
-use crate::secure::{b64url, pct, pct_decode, pkce_challenge, random};
+use crate::secure::{b64url, b64url_decode, pct, pct_decode, pkce_challenge, random};
 use crate::sys::log;
 
-pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.readonly";
+pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.modify";
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const CAL: &str = "https://www.googleapis.com/calendar/v3";
@@ -749,13 +749,28 @@ struct Message {
     #[serde(default)]
     label_ids: Vec<String>,
     #[serde(default)]
+    internal_date: Option<String>,
+    #[serde(default)]
     payload: Payload,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct Payload {
     #[serde(default)]
     headers: Vec<Header>,
+    #[serde(default)]
+    mime_type: String,
+    #[serde(default)]
+    body: PartBody,
+    #[serde(default)]
+    parts: Vec<Payload>,
+}
+
+#[derive(Deserialize, Default)]
+struct PartBody {
+    #[serde(default)]
+    data: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -821,6 +836,176 @@ struct Profile {
     email_address: String,
 }
 
+fn collect_parts(p: &Payload, out: &mut Vec<(String, String)>) {
+    if let Some(decoded) = p.body.data.as_deref().and_then(b64url_decode) {
+        out.push((
+            p.mime_type.clone(),
+            String::from_utf8_lossy(&decoded).into_owned(),
+        ));
+    }
+    for c in &p.parts {
+        collect_parts(c, out);
+    }
+}
+
+fn entity(s: &str) -> Option<char> {
+    match s {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        "hellip" => Some('…'),
+        "mdash" => Some('–'),
+        "ndash" => Some('–'),
+        "rsquo" | "lsquo" => Some('\''),
+        "ldquo" | "rdquo" => Some('"'),
+        _ => {
+            let n = s.strip_prefix("#")?;
+            let code = match n.strip_prefix(['x', 'X']) {
+                Some(h) => u32::from_str_radix(h, 16).ok()?,
+                None => n.parse().ok()?,
+            };
+            char::from_u32(code)
+        }
+    }
+}
+
+pub fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &lower[i..];
+        if rest.starts_with("<!--") {
+            i += lower[i..].find("-->").map_or(lower.len() - i, |e| e + 3);
+            continue;
+        }
+        if rest.starts_with("<script") || rest.starts_with("<style") {
+            let close = if rest.starts_with("<script") {
+                "</script>"
+            } else {
+                "</style>"
+            };
+            i += lower[i..]
+                .find(close)
+                .map_or(lower.len() - i, |e| e + close.len());
+            continue;
+        }
+        if rest.starts_with('<') {
+            let tag = lower[i + 1..]
+                .split(|c: char| c == '>' || c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            i += rest.find('>').map_or(rest.len(), |e| e + 1);
+            if matches!(
+                tag.as_str(),
+                "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "blockquote" | "hr"
+            ) {
+                out.push('\n');
+            } else if tag == "td" || tag == "th" {
+                out.push(' ');
+            }
+            continue;
+        }
+        if rest.starts_with('&') {
+            if let Some(len) = rest.find(';').filter(|e| *e <= 10) {
+                if let Some(c) = entity(&rest[1..len]) {
+                    out.push(c);
+                    i += len + 1;
+                    continue;
+                }
+            }
+        }
+        let c = html[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    let mut clean = String::with_capacity(out.len());
+    let mut space = false;
+    let mut newlines = 0;
+    for c in out.chars() {
+        match c {
+            '\n' => {
+                newlines += 1;
+                space = false;
+                if newlines <= 2 {
+                    clean.push('\n');
+                }
+            }
+            '\r' | '\t' => space = true,
+            c if c.is_whitespace() => space = true,
+            c => {
+                if space && !clean.is_empty() && !clean.ends_with('\n') {
+                    clean.push(' ');
+                }
+                space = false;
+                newlines = 0;
+                clean.push(c);
+            }
+        }
+    }
+    clean
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+pub fn parse_detail(
+    text: &str,
+    email: &str,
+    to_local: &dyn Fn(i64) -> (i32, u32),
+) -> Result<MailDetail, NetErr> {
+    let m: Message = parse(text)?;
+    let header = |name: &str| {
+        m.payload
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let subject = header("Subject");
+    let mut parts = Vec::new();
+    collect_parts(&m.payload, &mut parts);
+    let plain = parts
+        .iter()
+        .find(|(t, b)| t.starts_with("text/plain") && !b.trim().is_empty())
+        .map(|(_, b)| b.trim().to_string());
+    let body = plain.unwrap_or_else(|| {
+        parts
+            .iter()
+            .find(|(t, b)| t.starts_with("text/html") && !b.trim().is_empty())
+            .map(|(_, b)| html_to_text(b))
+            .unwrap_or_default()
+    });
+    let date = m
+        .internal_date
+        .as_deref()
+        .and_then(|d| d.parse::<i64>().ok())
+        .map(|ms| {
+            let (day, min) = to_local(ms / 1000);
+            format!("{}, {}", crate::data::day_label(day), crate::data::hm(min))
+        })
+        .unwrap_or_else(|| header("Date"));
+    Ok(MailDetail {
+        from: display_name(&header("From")),
+        subject: if subject.is_empty() {
+            "(no subject)".into()
+        } else {
+            subject
+        },
+        date,
+        body: body.chars().take(20_000).collect(),
+        link: mail_link(&m.thread_id, email),
+    })
+}
+
 pub fn parse_profile(text: &str) -> Result<String, NetErr> {
     Ok(parse::<Profile>(text)?.email_address)
 }
@@ -839,6 +1024,21 @@ pub fn messages_url() -> String {
 
 pub fn message_url(id: &str) -> String {
     format!("{GMAIL}/messages/{}", pct(id))
+}
+
+pub fn archive_url(id: &str) -> String {
+    format!("{}/modify", message_url(id))
+}
+
+pub fn archive_body() -> serde_json::Value {
+    serde_json::json!({ "removeLabelIds": ["INBOX"] })
+}
+
+pub fn archive_message(agent: &ureq::Agent, token: &str, id: &str) -> Result<(), NetErr> {
+    let req = agent
+        .post(&archive_url(id))
+        .set("Authorization", &format!("Bearer {token}"));
+    call(req, Some(Body::Json(archive_body()))).map(|_| ())
 }
 
 pub fn profile_url() -> String {
@@ -879,11 +1079,81 @@ mod tests {
         assert!(u.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A5555"));
         assert!(u.contains("code_challenge=CH&code_challenge_method=S256"));
         assert!(u.contains("access_type=offline"));
-        assert!(u.contains("gmail.readonly"));
+        assert!(u.contains("gmail.modify"));
         assert!(u.contains("calendar.events"));
         assert!(u.contains("calendar.calendarlist.readonly"));
         assert!(!u.contains("auth%2Fcalendar+") && !u.contains("auth%2Fcalendar%20"));
-        assert!(!u.contains("gmail.modify"));
+        assert!(
+            !u.contains("gmail.readonly"),
+            "gmail.readonly cannot archive: the modify call needs gmail.modify"
+        );
+    }
+
+    #[test]
+    fn archive_request_is_a_label_change() {
+        assert_eq!(
+            archive_url("18c0ffee00000001"),
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/18c0ffee00000001/modify"
+        );
+        assert_eq!(
+            archive_body(),
+            serde_json::json!({ "removeLabelIds": ["INBOX"] })
+        );
+    }
+
+    #[test]
+    fn message_detail_prefers_the_plain_part() {
+        let to_local = |s: i64| {
+            assert!(s > 0, "the parser feeds seconds, not milliseconds");
+            (days_from_civil(2026, 12, 9), 18 * 60 + 2)
+        };
+        let d = parse_detail(
+            &fixture("gmail_message_full.json"),
+            "me@example.com",
+            &to_local,
+        )
+        .unwrap();
+        assert_eq!(d.from, "Ana Example");
+        assert_eq!(d.subject, "Contract, last version");
+        assert!(d.body.starts_with("Hi Daniele,"));
+        assert!(d.body.contains("https://example.com/contract"));
+        assert!(!d.body.contains("Html only"));
+        assert_eq!(d.date, "Wednesday, December 9, 18:02");
+        assert_eq!(
+            d.link,
+            "https://mail.google.com/mail/?authuser=me%40example.com#all/18c0ffee000000aa"
+        );
+    }
+
+    #[test]
+    fn message_detail_falls_back_to_html() {
+        let to_local = |s: i64| {
+            assert!(s > 0, "the parser feeds seconds, not milliseconds");
+            (days_from_civil(2026, 12, 9), 18 * 60 + 2)
+        };
+        let d = parse_detail(&fixture("gmail_message_html.json"), "", &to_local).unwrap();
+        assert_eq!(d.from, "Rivera, Alex");
+        assert!(d.body.contains("Hi Daniele,"), "got {:?}", d.body);
+        assert!(
+            d.body.contains("HTML body & it has a link"),
+            "got {:?}",
+            d.body
+        );
+        assert!(d.body.contains("Bye <Ana>"));
+        assert!(!d.body.contains("var x") && !d.body.contains("color:red"));
+        assert!(d.body.contains("https://example.com/doc"));
+    }
+
+    #[test]
+    fn html_bodies_become_readable_text() {
+        assert_eq!(html_to_text("<p>a</p><p>b</p>"), "a\nb");
+        assert_eq!(html_to_text("a<br>b"), "a\nb");
+        assert_eq!(html_to_text("<p>x &amp; y</p>"), "x & y");
+        assert_eq!(html_to_text("<p>&#65;&#x42;&hellip;</p>"), "AB…");
+        assert_eq!(html_to_text("<div>a   b\n\n\nc</div>"), "a b\n\nc");
+        assert!(html_to_text("<script>hide()</script>shown").contains("shown"));
+        assert!(!html_to_text("<script>hide()</script>shown").contains("hide"));
+        assert_eq!(html_to_text("<!-- c --><p>z</p>"), "z");
     }
 
     #[test]
@@ -1120,5 +1390,115 @@ mod tests {
             Some("https://teams.microsoft.com/l/meetup-join/x".into())
         );
         assert_eq!(find_meeting_url("see https://example.com/doc."), None);
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::secure::read_protected;
+
+    fn labels(agent: &ureq::Agent, token: &str, id: &str) -> (u16, Vec<String>) {
+        let req = agent
+            .get(&message_url(id))
+            .query("format", "minimal")
+            .set("Authorization", &format!("Bearer {token}"));
+        let text = call(req, None).expect("labels request");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (
+            200,
+            v["labelIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l.as_str().unwrap().to_string())
+                .collect(),
+        )
+    }
+
+    #[test]
+    #[ignore]
+    fn live_archive_roundtrip() {
+        let cfg = crate::config::load();
+        let Some((cid, secret)) = cfg.google() else {
+            panic!("no google client in the local config");
+        };
+        let path = crate::sys::app_dir().join("google.token");
+        let rt = read_protected(&path).and_then(|b| String::from_utf8(b).ok());
+        let Some(rt) = rt else {
+            panic!("no google token: connect Google in the tray menu first");
+        };
+        let agent = crate::net::agent();
+        let access = match refresh(&agent, cid, secret, &rt) {
+            Ok(a) => a,
+            Err(_) => panic!("token refresh failed"),
+        };
+        let token = access.token;
+
+        let list = call(
+            agent
+                .get(&messages_url())
+                .query("q", MAIL_QUERY)
+                .query("maxResults", "1")
+                .set("Authorization", &format!("Bearer {token}")),
+            None,
+        )
+        .expect("inbox list");
+        let ids = parse_message_list(&list).unwrap();
+        let id = ids.first().expect("an inbox message").id.clone();
+
+        let (_, before) = labels(&agent, &token, &id);
+        println!("message {id} labels before: {before:?}");
+
+        match archive_message(&agent, &token, &id) {
+            Ok(()) => println!("POST {} -> 200 OK", archive_url(&id)),
+            Err(NetErr::Status(code, body)) => {
+                println!("POST {} -> HTTP {code}", archive_url(&id));
+                println!("body: {body}");
+                panic!("archive failed with HTTP {code}");
+            }
+            Err(e) => panic!("archive failed: {e}"),
+        }
+        let (_, after) = labels(&agent, &token, &id);
+        println!("message {id} labels after: {after:?}");
+        assert!(
+            !after.iter().any(|l| l == "INBOX"),
+            "the message is still in the inbox"
+        );
+
+        let restore = serde_json::json!({ "addLabelIds": ["INBOX"] });
+        let req = agent
+            .post(&archive_url(&id))
+            .set("Authorization", &format!("Bearer {token}"));
+        match call(req, Some(Body::Json(restore))) {
+            Ok(_) => println!("restored: POST {} -> 200 OK", archive_url(&id)),
+            Err(NetErr::Status(code, body)) => println!("restore failed: HTTP {code} {body}"),
+            Err(e) => println!("restore failed: {e}"),
+        }
+        let (_, back) = labels(&agent, &token, &id);
+        println!("message {id} labels after restore: {back:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_connect_scope() {
+        let cfg = crate::config::load();
+        let Some((cid, secret)) = cfg.google() else {
+            panic!("no google client in the local config");
+        };
+        let agent = crate::net::agent();
+        let url_file = std::env::temp_dir().join("glance_auth_url.txt");
+        let rt = connect(&agent, cid, secret, |url| {
+            std::fs::write(&url_file, url).unwrap();
+            println!("consent url ready");
+        })
+        .expect("connect returned an error");
+        println!("refresh token received: {} chars", rt.len());
+        let path = crate::sys::app_dir().join("google.token");
+        assert!(
+            crate::secure::write_protected(&path, rt.as_bytes()),
+            "could not save the token"
+        );
+        println!("token saved to {}", path.display());
     }
 }

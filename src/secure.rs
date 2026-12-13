@@ -89,6 +89,30 @@ pub fn b64url(data: &[u8]) -> String {
     s
 }
 
+pub fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 pub fn pkce_challenge(verifier: &str) -> String {
     b64url(&Sha256::digest(verifier.as_bytes()))
 }
@@ -140,6 +164,15 @@ mod tests {
         assert_eq!(b64url(b"fo"), "Zm8");
         assert_eq!(b64url(b"foo"), "Zm9v");
         assert_eq!(b64url(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn base64url_decode() {
+        assert_eq!(b64url_decode("").as_deref(), Some(&[][..]));
+        assert_eq!(b64url_decode("Zm9v").as_deref(), Some(&b"foo"[..]));
+        assert_eq!(b64url_decode("-_8").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(b64url_decode("Zm9v\r\n").as_deref(), Some(&b"foo"[..]));
+        assert!(b64url_decode("Zm9v!").is_none());
     }
 
     #[test]

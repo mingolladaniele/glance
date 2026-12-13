@@ -1,0 +1,63 @@
+{
+  "id": "18c0ffee00000001",
+  "threadId": "18c0ffee000000aa",
+  "labelIds": [
+    "UNREAD",
+    "INBOX"
+  ],
+  "internalDate": "1796922131000",
+  "payload": {
+    "partId": "",
+    "mimeType": "multipart/mixed",
+    "headers": [
+      {
+        "name": "Date",
+        "value": "Wed, 9 Dec 2026 18:02:11 +0100"
+      },
+      {
+        "name": "From",
+        "value": "Ana Example <ana@example.com>"
+      },
+      {
+        "name": "Subject",
+        "value": "Contract, last version"
+      }
+    ],
+    "parts": [
+      {
+        "partId": "0",
+        "mimeType": "multipart/alternative",
+        "body": {
+          "size": 0
+        },
+        "parts": [
+          {
+            "partId": "0.0",
+            "mimeType": "text/plain",
+            "body": {
+              "size": 113,
+              "data": "SGkgRGFuaWVsZSwKCmhlcmUgaXMgdGhlIGxhc3QgdmVyc2lvbiBvZiB0aGUgY29udHJhY3QuCgpSZXZpZXcgaXQgaGVyZTogaHR0cHM6Ly9leGFtcGxlLmNvbS9jb250cmFjdAoKVGhhbmtzLApBbmE"
+            }
+          },
+          {
+            "partId": "0.1",
+            "mimeType": "text/html",
+            "body": {
+              "size": 261,
+              "data": "PGh0bWw-PGhlYWQ-PHN0eWxlPnB7Y29sb3I6cmVkfTwvc3R5bGU-PHNjcmlwdD52YXIgeD0xOzwvc2NyaXB0PjwvaGVhZD48Ym9keT48cD5IaSA8Yj5EYW5pZWxlPC9iPiw8L3A-PHA-dGhpcyBpcyB0aGUgPGk-SFRNTDwvaT4gYm9keSAmYW1wOyBpdCBoYXMmbmJzcDthIGxpbms6IDxhIGhyZWY9Imh0dHBzOi8vZXhhbXBsZS5jb20vZG9jIj5odHRwczovL2V4YW1wbGUuY29tL2RvYzwvYT48L3A-PHA-QnllICZsdDtBbmEmZ3Q7PC9wPjwvYm9keT48L2h0bWw-"
+            }
+          }
+        ]
+      },
+      {
+        "partId": "1",
+        "mimeType": "application/pdf",
+        "filename": "contract.pdf",
+        "body": {
+          "attachmentId": "x",
+          "size": 5120
+        }
+      }
+    ]
+  }
+}
