@@ -59,7 +59,7 @@ pub const TEXT4: Color = white(0.36);
 pub const STROKE: Color = white(0.08);
 pub const HOVER: Color = white(0.07);
 pub const PRESS: Color = white(0.10);
-const TINT: Color = [0.11, 0.11, 0.115, 0.55];
+const TINT: Color = [53.0 / 255.0, 53.0 / 255.0, 54.0 / 255.0, 1.0];
 pub const NOW: u32 = 0xff8a80;
 pub const ACCENT: u32 = 0x60cdff;
 
