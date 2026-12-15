@@ -1525,6 +1525,19 @@ impl App {
         }
     }
 
+    fn refit_limit(&mut self) {
+        let s = self.dpi / 96.0;
+        self.panel.limit = None;
+        self.panel.build(&self.gfx);
+        let size = (
+            (self.panel.width() * s).ceil() as i32,
+            (self.panel.height * s).ceil() as i32,
+        );
+        let (_, y) = self.place.pos(size, self.dpi);
+        let below = self.place.usable.bottom - self.place.margin - y;
+        self.panel.limit = Some(below as f32 / s);
+    }
+
     fn click(&mut self, pos: (f32, f32)) {
         let hit = self.panel.hits_at(Some(pos)).last().copied();
         let mode = self.panel.mode;
@@ -1556,16 +1569,19 @@ impl App {
             Some(Hit::Today) => self.set_day(self.panel.today),
             Some(Hit::ModeDay) => {
                 self.panel.mode = ViewMode::Day;
+                self.refit_limit();
             }
             Some(Hit::ModeWeek) => {
                 self.panel.mode = ViewMode::Week;
                 self.panel.mail_view = None;
                 self.panel.mail_sel = None;
                 self.mail_src = None;
+                self.refit_limit();
             }
             Some(Hit::WeekDay(day)) => {
                 self.panel.mode = ViewMode::Day;
                 self.set_day(day);
+                self.refit_limit();
             }
             Some(Hit::Check(i)) => {
                 let day = p.day;
