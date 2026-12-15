@@ -2,16 +2,20 @@
 
 mod config;
 mod data;
+mod events;
 mod form;
 mod google;
 mod icon;
 mod layout;
+mod mock;
 mod net;
 mod secure;
 mod sync;
 mod sys;
 mod todoist;
 mod ui;
+mod week_actions;
+mod week_drag;
 
 use std::cell::RefCell;
 
@@ -59,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
     WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
     WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -67,7 +71,7 @@ use crate::data::{Mail, Task};
 use crate::form::{Act, Form, Other, Status, FORM_W};
 use crate::google::WriteErr;
 use crate::sys::{log, qpc, qpc_ms};
-use crate::ui::{rect, Gfx, Hit, Panel, Sel, HEAD_H, WIDTH};
+use crate::ui::{rect, Gfx, Hit, Panel, Sel, ViewMode, HEAD_H};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_PANEL: u32 = WM_APP + 3;
@@ -123,6 +127,7 @@ struct App {
     mail_src: Option<layout::Rect>,
     draft: Option<Draft>,
     sync: sync::Handle,
+    drag: week_drag::Drag,
     started_at: u64,
     start_cursor: POINT,
     cursor_moved: bool,
@@ -320,12 +325,22 @@ fn form_away(open: bool, hit: Option<Hit>) -> Away {
     }
 }
 
+fn clock() -> (i32, u32) {
+    mock::clock().unwrap_or_else(data::now)
+}
+
 impl App {
     fn update(&mut self) {
         self.panel.build(&self.gfx);
-        let h = (self.panel.height * self.dpi / 96.0).ceil() as i32;
-        if self.visible && h != self.size.1 {
-            self.size.1 = h;
+        let s = self.dpi / 96.0;
+        let w = (self.panel.width() * s).ceil() as i32;
+        let h = (self.panel.height * s).ceil() as i32;
+        if self.visible && (w != self.size.0 || h != self.size.1) {
+            let width_changed = w != self.size.0;
+            self.size = (w, h);
+            if width_changed {
+                self.origin = self.place.pos(self.size, self.dpi);
+            }
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -333,11 +348,14 @@ impl App {
                     self.origin.0,
                     self.origin.1,
                     self.size.0,
-                    h,
+                    self.size.1,
                     SWP_NOACTIVATE,
                 );
             }
             self.shape_panel();
+            if self.fw.form.is_some() {
+                self.form_place();
+            }
         }
         if self.visible && self.panel.mail_view.is_some() {
             let (x, y) = self.mail_position(self.mail_src);
@@ -352,6 +370,23 @@ impl App {
     }
 
     fn others(&self, day: i32) -> Vec<Other> {
+        if self.panel.mock {
+            return self
+                .panel
+                .events
+                .on(day)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, e)| Other {
+                    id: Some(e.id.clone()),
+                    idx,
+                    start: if e.all_day { 0 } else { e.start },
+                    end: if e.all_day { 1440 } else { e.end },
+                    title: e.title.clone(),
+                    all_day: e.all_day,
+                })
+                .collect();
+        }
         self.panel
             .store
             .days
@@ -382,7 +417,7 @@ impl App {
             p.today,
             p.now,
             &others,
-            p.store.calendars(),
+            p.calendars(),
             self.fw.seq,
         );
         self.panel.sel = Some(Sel::Add);
@@ -393,28 +428,35 @@ impl App {
 
     fn open_edit_event(&mut self, i: usize) {
         let day = self.panel.day;
-        let cals = self.panel.store.calendars();
+        let cals = self.panel.calendars();
         self.fw.seq += 1;
         let seq = self.fw.seq;
-        let Some(e) = self
-            .panel
-            .store
-            .days
-            .get(&day)
-            .and_then(|d| d.events.get(i))
-        else {
-            return;
+        let (f, id, rule) = if self.panel.mock {
+            let Some(c) = self.panel.events.on(day).into_iter().nth(i).cloned() else {
+                return;
+            };
+            let ev = c.to_data();
+            let f = Form::edit(&ev, day, i, cals, seq);
+            (f, Some(c.id.clone()), None)
+        } else {
+            let Some(e) = self.panel.store.days.get(&day).and_then(|d| d.events.get(i)) else {
+                return;
+            };
+            let f = Form::edit(e, day, i, cals, seq);
+            let id = e.meta.as_ref().map(|m| m.id.clone());
+            let rule = e.meta.as_ref().and_then(|m| {
+                m.recurring
+                    .as_ref()
+                    .map(|master| (m.cal.clone(), master.clone()))
+            });
+            (f, id, rule)
         };
-        let f = Form::edit(e, day, i, cals, seq);
-        let id = e.meta.as_ref().map(|m| m.id.clone());
-        if let (Some(m), true) = (&e.meta, self.panel.store.is_live()) {
-            if let Some(master) = &m.recurring {
-                self.sync.send(sync::Cmd::Rule {
-                    seq,
-                    cal: m.cal.clone(),
-                    id: master.clone(),
-                });
-            }
+        if let (Some((cal, master)), true) = (rule, self.panel.store.is_live()) {
+            self.sync.send(sync::Cmd::Rule {
+                seq,
+                cal,
+                id: master,
+            });
         }
         self.panel.sel = Some(Sel::Event(day, i, id));
         self.fw.src = Some((day, i));
@@ -698,6 +740,44 @@ impl App {
     }
 
     fn save_form(&mut self) {
+        if self.panel.mock {
+            let Some(f) = self.fw.form.as_ref() else {
+                return;
+            };
+            let day = f.day;
+            let title = f.title.trim().to_string();
+            let start = if f.all_day { 0 } else { f.start };
+            let end = if f.all_day { 1440 } else { f.end.min(1440) };
+            if let Some(id) = f.id.clone() {
+                let patch = events::EventPatch {
+                    title: Some(title),
+                    day: Some(f.day),
+                    start: Some(start),
+                    end: Some(end),
+                    all_day: Some(f.all_day),
+                    color: Some(f.color),
+                    calendar: Some(f.cal.clone()),
+                    notes: Some(f.notes.clone()),
+                };
+                let _ = self.panel.events.update_event(&id, patch, events::Scope::This);
+            } else {
+                self.panel.events.create(events::NewEvent {
+                    title,
+                    day: f.day,
+                    start,
+                    end,
+                    all_day: f.all_day,
+                    color: f.color,
+                    calendar: f.cal.clone(),
+                    notes: f.notes.clone(),
+                });
+            }
+            log("mock event saved locally");
+            self.close_form(true);
+            self.set_day(day);
+            self.update();
+            return;
+        }
         let live = self.panel.store.is_live();
         let Some(f) = self.fw.form.as_mut() else {
             return;
@@ -728,6 +808,23 @@ impl App {
     }
 
     fn delete_form(&mut self) {
+        if self.panel.mock {
+            let Some(f) = self.fw.form.as_ref() else {
+                return;
+            };
+            let id = f.id.clone();
+            let day = f.day;
+            if let Some(id) = id {
+                let _ = self.panel.events.delete_event(&id, events::Scope::This);
+            }
+            log("mock event deleted locally");
+            self.close_form(true);
+            if self.panel.mode == ViewMode::Day {
+                self.set_day(day);
+            }
+            self.update();
+            return;
+        }
         let live = self.panel.store.is_live();
         let Some(f) = self.fw.form.as_mut() else {
             return;
@@ -895,7 +992,7 @@ impl App {
     fn show(&mut self, t0: i64, pinned: bool) {
         self.pinned = pinned;
         self.outside_since = None;
-        let (today, now) = data::now();
+        let (today, now) = clock();
         let p = &mut self.panel;
         p.store.refresh(today);
         (p.today, p.now, p.day) = (today, now, today);
@@ -951,7 +1048,7 @@ impl App {
             self.panel.limit = Some(room as f32 / s);
             self.panel.build(&self.gfx);
             self.size = (
-                (WIDTH * s).ceil() as i32,
+                (self.panel.width() * s).ceil() as i32,
                 (self.panel.height * s).ceil() as i32,
             );
             self.open_t0 = Some(t0);
@@ -1084,7 +1181,7 @@ impl App {
         };
         let p = &mut self.panel;
         p.store.set_live(snap);
-        let (today, now) = data::now();
+        let (today, now) = clock();
         if p.store.refresh(today) && self.visible {
             if p.today != today {
                 (p.today, p.day) = (today, today);
@@ -1127,15 +1224,39 @@ impl App {
 
     fn click(&mut self, pos: (f32, f32)) {
         let hit = self.panel.hits_at(Some(pos)).last().copied();
+        let mode = self.panel.mode;
         if form_away(self.fw.form.is_some(), hit) != Away::None {
             self.close_form(false);
         }
         self.panel.focus = hit == Some(Hit::Add);
+        if hit.is_none() && mode == ViewMode::Week && week_actions::click(&mut self.panel, pos) {
+            self.update();
+            return;
+        }
         let p = &mut self.panel;
         match hit {
-            Some(Hit::Prev) => self.set_day(self.panel.day - 1),
-            Some(Hit::Next) => self.set_day(self.panel.day + 1),
+            Some(Hit::Prev) => {
+                let step = if self.panel.mode == ViewMode::Week { 7 } else { 1 };
+                self.set_day(self.panel.day - step);
+            }
+            Some(Hit::Next) => {
+                let step = if self.panel.mode == ViewMode::Week { 7 } else { 1 };
+                self.set_day(self.panel.day + step);
+            }
             Some(Hit::Today) => self.set_day(self.panel.today),
+            Some(Hit::ModeDay) => {
+                self.panel.mode = ViewMode::Day;
+            }
+            Some(Hit::ModeWeek) => {
+                self.panel.mode = ViewMode::Week;
+                self.panel.mail_view = None;
+                self.panel.mail_sel = None;
+                self.mail_src = None;
+            }
+            Some(Hit::WeekDay(day)) => {
+                self.panel.mode = ViewMode::Day;
+                self.set_day(day);
+            }
             Some(Hit::Check(i)) => {
                 let day = p.day;
                 if let Some(t) = p.store.days.get_mut(&day).and_then(|d| d.tasks.get_mut(i)) {
@@ -1271,6 +1392,10 @@ impl App {
     fn double_click(&mut self, pos: (f32, f32)) {
         let hit = self.panel.hits_at(Some(pos)).last().copied();
         log(&format!("double click on {hit:?}"));
+        if self.panel.mode == ViewMode::Week && week_actions::double_click(&mut self.panel, pos) {
+            self.update();
+            return;
+        }
         if let Some(Hit::Mail(i)) = hit {
             self.open_mail(i);
         }
@@ -1349,6 +1474,9 @@ impl App {
             }
             return;
         }
+        if self.panel.mode == ViewMode::Week && week_actions::key(&mut self.panel, vk) {
+            return;
+        }
         if self.panel.focus {
             return;
         }
@@ -1369,10 +1497,11 @@ impl App {
             }
             return;
         }
+        let step = if self.panel.mode == ViewMode::Week { 7 } else { 1 };
         let p = &self.panel;
         match vk {
-            v if v == VK_LEFT.0 => self.set_day(p.day - 1),
-            v if v == VK_RIGHT.0 => self.set_day(p.day + 1),
+            v if v == VK_LEFT.0 => self.set_day(p.day - step),
+            v if v == VK_RIGHT.0 => self.set_day(p.day + step),
             v if v == b'T' as u16 => self.set_day(p.today),
             _ => return,
         }
@@ -1570,6 +1699,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => handled(with_app(|a| {
             let pos = a.mouse(lp);
+            if a.drag.active() {
+                if a.drag.pointer_move(&mut a.panel, pos) {
+                    a.update();
+                }
+                return;
+            }
             if !a.tracking {
                 a.tracking = true;
                 let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -1580,8 +1715,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
             }
             let before = a.panel.hits_at(a.panel.mouse);
+            let hover_before = a.panel.mouse;
             a.panel.mouse = Some(pos);
-            if a.panel.hits_at(Some(pos)) != before {
+            if a.panel.hits_at(Some(pos)) != before || a.panel.mouse != hover_before {
                 a.update();
             }
         })),
@@ -1592,8 +1728,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         })),
         WM_LBUTTONDOWN => handled(with_app(|a| {
             let pos = a.mouse(lp);
+            if a.panel.mode == ViewMode::Week && a.drag.pointer_down(&a.panel, pos) {
+                return;
+            }
             a.pin();
             a.click(pos);
+        })),
+        WM_LBUTTONUP => handled(with_app(|a| {
+            if a.drag.active() {
+                let pos = a.mouse(lp);
+                if a.drag.pointer_up(&mut a.panel, pos) {
+                    a.update();
+                }
+            }
         })),
         WM_LBUTTONDBLCLK => handled(with_app(|a| {
             let pos = a.mouse(lp);
@@ -1602,8 +1749,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         })),
         WM_MOUSEWHEEL => handled(with_app(|a| {
             let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
-            let max = a.panel.max_scroll();
-            a.panel.scroll = (a.panel.scroll - delta * 48.0).clamp(0.0, max);
+            if a.panel.mode == ViewMode::Week {
+                a.panel.scroll_week(-delta * 48.0);
+            } else {
+                let max = a.panel.max_scroll();
+                a.panel.scroll = (a.panel.scroll - delta * 48.0).clamp(0.0, max);
+            }
             a.update();
         })),
         WM_KEYDOWN => handled(with_app(|a| a.key(wp.0 as u16))),
@@ -1873,6 +2024,18 @@ fn main() {
             }
         };
         fgfx.tint = [53.0 / 255.0, 53.0 / 255.0, 53.0 / 255.0, 1.0];
+        let mut panel = Panel::default();
+        panel.week_scroll = ui::week::DEFAULT_SCROLL;
+        if mock::enabled() {
+            panel.mock = true;
+            panel.events = mock::store();
+            log("mock mode: GLANCE_MOCK active");
+        }
+        let sync = if panel.mock {
+            sync::Handle::mock()
+        } else {
+            sync::start(hwnd)
+        };
         let mut app = App {
             hwnd,
             fw: FormWin {
@@ -1887,7 +2050,7 @@ fn main() {
                 seq: 0,
             },
             gfx,
-            panel: Panel::default(),
+            panel,
             visible: false,
             pinned: false,
             hover_pending: false,
@@ -1904,7 +2067,8 @@ fn main() {
             mail_undo: None,
             mail_src: None,
             draft: None,
-            sync: sync::start(hwnd),
+            sync,
+            drag: week_drag::Drag::default(),
             started_at: GetTickCount64(),
             start_cursor: {
                 let mut pt = POINT::default();
@@ -1913,9 +2077,10 @@ fn main() {
             },
             cursor_moved: false,
         };
-        let (today, _) = data::now();
+        let (today, now) = clock();
         app.panel.store.refresh(today);
         app.panel.today = today;
+        app.panel.now = now;
         app.panel.day = today;
         app.panel.build(&app.gfx);
         app.paint();

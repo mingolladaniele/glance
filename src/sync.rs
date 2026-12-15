@@ -105,6 +105,18 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Mock mode handle: no worker thread, no config, no Google; commands are
+    /// dropped and no snapshot/reply is ever returned.
+    pub fn mock() -> Handle {
+        let (tx, rx) = channel();
+        drop(rx);
+        Handle {
+            tx,
+            out: Arc::new(Mutex::new(None)),
+            replies: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
     }

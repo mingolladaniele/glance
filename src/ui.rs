@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -28,7 +29,11 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::data::{day_label, duration, hm, weekday, Store};
+use crate::data::{CalInfo, duration, hm, weekday, Store};
+use crate::events::{CalEvent, EventStore};
+
+#[path = "week.rs"]
+pub mod week;
 
 pub type Rf = D2D_RECT_F;
 
@@ -77,6 +82,9 @@ pub enum Hit {
     Prev,
     Next,
     Today,
+    ModeDay,
+    ModeWeek,
+    WeekDay(i32),
     Event(usize),
     Join(usize),
     Task(usize),
@@ -102,6 +110,16 @@ pub enum Font {
     BodyBold,
     Sub,
     Tiny,
+    Micro,
+    WeekdayBold,
+    EventTitle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ViewMode {
+    #[default]
+    Day,
+    Week,
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +163,8 @@ pub enum Prim {
     Circle(f32, f32, f32, Option<Color>, Option<Color>),
     Line(f32, f32, f32, Color),
     Clip(bool),
+    PushClip(D2D_RECT_F),
+    PopClip,
 }
 
 pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
@@ -185,7 +205,7 @@ impl Gfx {
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let specs: [(f32, DWRITE_FONT_WEIGHT); 8] = [
+            let specs: [(f32, DWRITE_FONT_WEIGHT); 11] = [
                 (14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                 (12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                 (12.0, DWRITE_FONT_WEIGHT_NORMAL),
@@ -194,6 +214,9 @@ impl Gfx {
                 (14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                 (13.0, DWRITE_FONT_WEIGHT_NORMAL),
                 (11.0, DWRITE_FONT_WEIGHT_NORMAL),
+                (10.0, DWRITE_FONT_WEIGHT_NORMAL),
+                (13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                (12.0, DWRITE_FONT_WEIGHT_MEDIUM),
             ];
             let mut fonts = Vec::new();
             for (size, weight) in specs {
@@ -504,6 +527,12 @@ impl Gfx {
                         rt.PopAxisAlignedClip();
                     }
                 }
+                Prim::PushClip(r) => {
+                    rt.PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+                Prim::PopClip => {
+                    rt.PopAxisAlignedClip();
+                }
             }
         }
         rt.EndDraw(None, None)
@@ -625,6 +654,12 @@ pub enum Sel {
 #[derive(Default)]
 pub struct Panel {
     pub sel: Option<Sel>,
+    pub mode: ViewMode,
+    pub mock: bool,
+    pub events: EventStore,
+    pub week_scroll: f32,
+    pub week_geom: week::WeekGeom,
+    pub week_boxes: Vec<week::WeekBox>,
     pub store: Store,
     pub today: i32,
     pub now: u32,
@@ -688,7 +723,27 @@ fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
 
 impl Panel {
     pub fn scene(&self) -> (&[Prim], D2D_RECT_F) {
-        (&self.prims, rect(0.0, HEAD_H, WIDTH, self.height))
+        (&self.prims, rect(0.0, HEAD_H, self.width(), self.height))
+    }
+
+    pub fn width(&self) -> f32 {
+        match self.mode {
+            ViewMode::Day => WIDTH,
+            ViewMode::Week => week::WEEK_W,
+        }
+    }
+
+    pub fn calendars(&self) -> Vec<CalInfo> {
+        if self.mock {
+            crate::mock::calendars()
+        } else {
+            self.store.calendars()
+        }
+    }
+
+    pub fn scroll_week(&mut self, dy: f32) {
+        let max = self.max_scroll();
+        self.week_scroll = (self.week_scroll + dy).clamp(0.0, max);
     }
 
     fn selected(&self, i: usize, id: Option<&str>) -> bool {
@@ -716,6 +771,9 @@ impl Panel {
     }
 
     pub fn max_scroll(&self) -> f32 {
+        if self.mode == ViewMode::Week {
+            return (week::CONTENT_H - self.week_geom.vp_h).max(0.0);
+        }
         (self.content_h - (self.max_h() - HEAD_H)).max(0.0)
     }
 
@@ -935,30 +993,62 @@ impl Panel {
         self.mail_view = Some(v);
     }
 
-    pub fn build(&mut self, gfx: &Gfx) {
-        self.prims.clear();
-        self.hits.clear();
-        self.event_rows.clear();
-        self.add_row = None;
-        self.mail_rows.clear();
-        self.in_content = false;
-        if self.mail_view.is_some() {
-            self.build_mail_view(gfx);
-            return;
+    fn tab(&mut self, r: D2D_RECT_F, label: &str, active: bool, h: Hit) {
+        let on = self.hov(&r);
+        if on {
+            self.prims
+                .push(Prim::Fill(r, if active { 0.0 } else { 4.0 }, HOVER));
         }
-        let is_today = self.day == self.today;
+        self.text(
+            rect(r.left + 8.0, r.top, r.right - 4.0, r.bottom),
+            label,
+            if active { Font::SmallBold } else { Font::Small },
+            if active { TEXT } else { white(0.733) },
+        );
+        if active {
+            self.prims.push(Prim::Fill(
+                rect(r.left, r.bottom - 1.0, r.right, r.bottom),
+                0.0,
+                rgb(ACCENT, 1.0),
+            ));
+        }
+        self.hit(r, h);
+    }
 
+    fn header(&mut self, gfx: &Gfx) {
+        let w = self.width();
+        let right = w - 8.0;
+        let next_r = rect(right - 28.0, 10.0, right, 38.0);
         let tw = gfx.measure(Font::Small, "Today") + 16.0;
-        let today_r = rect(322.0 - tw, 10.0, 322.0, 38.0);
-        let prev_l = today_r.left - 28.0;
+        let today_r = rect(next_r.left - tw, 10.0, next_r.left, 38.0);
+        let prev_r = rect(today_r.left - 28.0, 10.0, today_r.left, 38.0);
+        let nav_end = prev_r.left - 6.0;
+        let label_w = |s: &str| {
+            gfx.measure(Font::Small, s)
+                .max(gfx.measure(Font::SmallBold, s))
+                + 16.0
+        };
+        let ww = label_w("Week").max(28.0);
+        let dw = label_w("Day").max(28.0);
+        let week_r = rect(nav_end - ww, 10.0, nav_end, 38.0);
+        let day_r = rect(week_r.left - dw, 10.0, week_r.left, 38.0);
+        let title = match self.mode {
+            ViewMode::Day => week::short_day_title(self.day),
+            ViewMode::Week => week::week_title(self.day),
+        };
+        self.text(
+            rect(16.0, 10.0, (day_r.left - 8.0).max(20.0), 38.0),
+            title,
+            Font::Day,
+            TEXT,
+        );
+        self.tab(day_r, "Day", self.mode == ViewMode::Day, Hit::ModeDay);
+        self.tab(week_r, "Week", self.mode == ViewMode::Week, Hit::ModeWeek);
+        self.icon_button(prev_r, Ic::Prev, 14.0, Hit::Prev, TEXT3, HOVER);
+        let is_today = self.day == self.today;
         if is_today {
             self.text(
-                rect(
-                    today_r.left + 8.0,
-                    today_r.top,
-                    today_r.right,
-                    today_r.bottom,
-                ),
+                rect(today_r.left + 8.0, today_r.top, today_r.right, today_r.bottom),
                 "Today",
                 Font::Small,
                 TEXT4,
@@ -969,63 +1059,68 @@ impl Panel {
                 self.prims.push(Prim::Fill(today_r, 4.0, HOVER));
             }
             self.text(
-                rect(
-                    today_r.left + 8.0,
-                    today_r.top,
-                    today_r.right,
-                    today_r.bottom,
-                ),
+                rect(today_r.left + 8.0, today_r.top, today_r.right, today_r.bottom),
                 "Today",
                 Font::Small,
                 if on { TEXT } else { TEXT2 },
             );
             self.hit(today_r, Hit::Today);
         }
-        self.text(
-            rect(16.0, 10.0, prev_l - 4.0, 38.0),
-            day_label(self.day),
-            Font::Day,
-            TEXT,
-        );
-        self.icon_button(
-            rect(prev_l, 10.0, today_r.left, 38.0),
-            Ic::Prev,
-            14.0,
-            Hit::Prev,
-            TEXT3,
-            HOVER,
-        );
-        self.icon_button(
-            rect(324.0, 10.0, 352.0, 38.0),
-            Ic::Next,
-            14.0,
-            Hit::Next,
-            TEXT3,
-            HOVER,
-        );
+        self.icon_button(next_r, Ic::Next, 14.0, Hit::Next, TEXT3, HOVER);
+    }
+
+    pub fn build(&mut self, gfx: &Gfx) {
+        self.prims.clear();
+        self.hits.clear();
+        self.event_rows.clear();
+        self.add_row = None;
+        self.mail_rows.clear();
+        self.week_boxes.clear();
+        self.in_content = false;
+        if self.mode == ViewMode::Week {
+            self.build_week(gfx);
+            return;
+        }
+        if self.mail_view.is_some() {
+            self.build_mail_view(gfx);
+            return;
+        }
+        let is_today = self.day == self.today;
+
+        self.header(gfx);
 
         self.in_content = true;
         self.prims.push(Prim::Clip(true));
         let mut y = HEAD_H - self.scroll;
         let day = self.day;
         let day_data = self.store.days.remove(&day).unwrap_or_default();
+        let mock_events: Vec<crate::data::Event> = if self.mock {
+            self.week_day_events(day)
+                .iter()
+                .map(CalEvent::to_data)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let events: &[crate::data::Event] = if self.mock {
+            &mock_events
+        } else {
+            &day_data.events
+        };
 
         self.section(&mut y, "Calendar", true);
         if let Some(note) = self.store.cal_note(day).map(str::to_string) {
             self.empty(&mut y, &note);
-        } else if day_data.events.is_empty() {
+        } else if events.is_empty() {
             self.empty(&mut y, "No events.");
         } else {
             let next_meet = if is_today {
-                day_data
-                    .events
-                    .iter()
-                    .position(|e| e.end > self.now && e.meet.is_some())
+                events.iter().position(|e| e.end > self.now && e.meet.is_some())
             } else {
                 None
             };
             let mut line_done = !is_today;
-            for (i, e) in day_data.events.iter().enumerate() {
+            for (i, e) in events.iter().enumerate() {
                 if !line_done && e.start > self.now {
                     self.now_line(gfx, &mut y);
                     line_done = true;
