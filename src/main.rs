@@ -1764,32 +1764,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             })),
             WM_CONTEXTMENU => {
-                let ours = with_app(|a| {
-                    if !a.visible || a.panel.mode != ViewMode::Week || a.drag.active() {
-                        return false;
-                    }
-                    if a.panel.week_ui.menu.is_some() || a.panel.week_ui.dialog.is_some() {
-                        week_actions::dismiss(&mut a.panel);
-                        a.panel.week_ui.dialog = None;
-                        a.update();
-                        return true;
-                    }
-                    let pos = context_pos(hwnd, lp, a.dpi);
-                    if week_actions::context_menu(&mut a.panel, pos) {
-                        a.pin();
-                        a.after_week_actions();
-                        return true;
-                    }
-                    false
-                })
-                .unwrap_or(false);
-                if ours {
-                    Some(LRESULT(0))
-                } else {
-                    with_app(|a| a.hide());
-                    context_menu(hwnd);
-                    Some(LRESULT(0))
-                }
+                with_app(|a| a.hide());
+                context_menu(hwnd);
+                Some(LRESULT(0))
             }
             _ => Some(LRESULT(0)),
         },
@@ -1879,6 +1856,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.update();
         })),
         WM_KEYDOWN => handled(with_app(|a| a.key(wp.0 as u16))),
+        WM_CONTEXTMENU => {
+            let ours = with_app(|a| {
+                if !a.visible || a.panel.mode != ViewMode::Week || a.drag.active() {
+                    return false;
+                }
+                if a.panel.week_ui.menu.is_some() || a.panel.week_ui.dialog.is_some() {
+                    week_actions::dismiss(&mut a.panel);
+                    a.panel.week_ui.dialog = None;
+                    a.update();
+                    return true;
+                }
+                let pos = context_pos(hwnd, lp, a.dpi);
+                if week_actions::context_menu(&mut a.panel, pos) {
+                    a.pin();
+                    a.after_week_actions();
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if ours {
+                Some(LRESULT(0))
+            } else {
+                with_app(|a| a.hide());
+                context_menu(hwnd);
+                Some(LRESULT(0))
+            }
+        }
         WM_CHAR => handled(with_app(|a| a.char(wp.0 as u16))),
         WM_TIMER => handled(with_app(|a| match wp.0 {
             TIMER_FADE => {

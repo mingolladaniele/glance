@@ -221,14 +221,17 @@ fn in_grid(panel: &Panel, pos: (f32, f32)) -> bool {
 }
 
 fn clear_missing_sel(panel: &mut Panel) {
-    if let Some(sel) = panel.week_ui.sel.clone() {
-        if !panel
-            .week_boxes
-            .iter()
-            .any(|b| b.id == sel || panel.events.get(&sel).is_some())
-        {
-            panel.week_ui.sel = None;
-        }
+    let Some(sel) = panel.week_ui.sel.clone() else {
+        return;
+    };
+    let from_store = panel.mock || !panel.events.all().is_empty();
+    let exists = if from_store {
+        panel.events.get(&sel).is_some()
+    } else {
+        panel.week_boxes.iter().any(|b| b.id == sel)
+    };
+    if !exists {
+        panel.week_ui.sel = None;
     }
 }
 
@@ -299,8 +302,10 @@ fn delete_now(panel: &mut Panel, id: &str, scope: Scope) {
     let snap = panel.events.clone();
     if panel.events.delete_event(id, scope).is_ok() {
         finish_change(panel, snap, "Deleted");
-        if panel.week_ui.sel.as_deref() == Some(id) || panel.events.get(id).is_none() {
+        if panel.week_ui.sel.as_deref() == Some(id) {
             panel.week_ui.sel = None;
+        } else {
+            clear_missing_sel(panel);
         }
     }
 }
@@ -1173,6 +1178,15 @@ mod tests {
         assert_eq!(copy.title, "Product sync (copy)");
         assert_eq!(copy.day, mon + 1);
         assert_eq!((copy.start, copy.end), (960, 1005));
+        add_box(
+            &mut p,
+            &new_id,
+            mon + 1,
+            false,
+            960,
+            1005,
+            rect(300.0, 330.0, 400.0, 370.0),
+        );
         p.week_ui.undo_rect = Some(rect(600.0, 10.0, 640.0, 38.0));
         assert!(click(&mut p, (610.0, 20.0)));
         assert_eq!(p.events.all().len(), before);
