@@ -312,13 +312,9 @@ fn current_tint() -> Color {
 }
 
 impl Panel {
-    /// Events for one day coming from the active source (mock store or Google store).
+    /// Events for one day coming from the active week store (mock or live mirror).
     pub(super) fn week_day_events(&self, day: i32) -> Vec<CalEvent> {
-        if self.mock {
-            self.events.on(day).into_iter().cloned().collect()
-        } else {
-            crate::events::from_data_days(&self.store.days, day)
-        }
+        self.events.on(day).into_iter().cloned().collect()
     }
 
     pub(super) fn build_week(&mut self, gfx: &Gfx) {

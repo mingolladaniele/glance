@@ -14,6 +14,7 @@ use crate::net::{call, Body, NetErr};
 use crate::secure::{read_protected, write_protected};
 use crate::sys::{app_dir, log, open_url};
 use crate::todoist;
+use crate::week_live::{Created, LiveMethod, LiveOp};
 
 pub const WM_DATA: u32 = WM_APP + 2;
 pub const WM_REPLY: u32 = WM_APP + 4;
@@ -54,6 +55,10 @@ pub enum Cmd {
         cal: String,
         id: String,
     },
+    Live {
+        batch: u64,
+        ops: Vec<LiveOp>,
+    },
 }
 
 pub struct EventWrite {
@@ -80,6 +85,10 @@ pub enum Reply {
     Rule {
         seq: u64,
         text: String,
+    },
+    Week {
+        batch: u64,
+        result: Result<Vec<Created>, WriteErr>,
     },
     Archived {
         id: String,
@@ -406,7 +415,78 @@ impl Worker {
                     Err(e) => log(&format!("recurrence lookup failed: {e}")),
                 }
             }
+            Cmd::Live { batch, ops } => {
+                let (result, any) = self.run_live(&ops);
+                if any {
+                    self.refresh_calendar();
+                    self.publish();
+                    self.save_cache();
+                }
+                self.reply(Reply::Week { batch, result });
+            }
         }
+    }
+
+    fn run_live(
+        &mut self,
+        ops: &[LiveOp],
+    ) -> (Result<Vec<Created>, WriteErr>, bool) {
+        let mut created = Vec::new();
+        let mut any = false;
+        for op in ops {
+            let r = match op.method {
+                LiveMethod::Insert => {
+                    let body = op.body.clone().map(Body::Json);
+                    self.gsend("POST", &google::events_url(&op.cal), &[], body)
+                        .map(|text| {
+                            let id = serde_json::from_str::<serde_json::Value>(&text)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("id")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::to_string)
+                                });
+                            if let Some(id) = id {
+                                created.push(Created {
+                                    tag: op.tag.clone(),
+                                    cal: op.cal.clone(),
+                                    id,
+                                });
+                            }
+                        })
+                }
+                LiveMethod::Patch => {
+                    let src = op.from_cal.as_deref().unwrap_or(&op.cal);
+                    let id = op.id.as_deref().unwrap_or("");
+                    let body = op.body.clone().map(Body::Json);
+                    let mut r = self.gsend("PATCH", &google::event_url(src, id), &[], body);
+                    if r.is_ok() && op.from_cal.as_deref().is_some_and(|f| f != op.cal) {
+                        r = self.gsend(
+                            "POST",
+                            &google::move_url(src, id),
+                            &[("destination", op.cal.as_str())],
+                            Some(Body::Empty),
+                        );
+                    }
+                    r.map(|_| ())
+                }
+                LiveMethod::Delete => {
+                    let id = op.id.as_deref().unwrap_or("");
+                    match self.gsend("DELETE", &google::event_url(&op.cal, id), &[], None) {
+                        Ok(_) | Err(NetErr::Status(410, _)) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match r {
+                Ok(()) => any = true,
+                Err(e) => {
+                    log(&format!("week live write failed: {e}"));
+                    return (Err(self.classify(&e)), any);
+                }
+            }
+        }
+        (Ok(created), any)
     }
 
     fn classify(&self, e: &NetErr) -> WriteErr {

@@ -16,6 +16,7 @@ mod todoist;
 mod ui;
 mod week_actions;
 mod week_drag;
+mod week_live;
 
 use std::cell::RefCell;
 
@@ -130,6 +131,10 @@ struct App {
     draft: Option<Draft>,
     sync: sync::Handle,
     drag: week_drag::Drag,
+    live_seen: events::EventStore,
+    live_backed_up: bool,
+    live_batch: u64,
+    live_pending: Option<PendingLive>,
     started_at: u64,
     start_cursor: POINT,
     cursor_moved: bool,
@@ -141,6 +146,15 @@ struct MailUndo {
     index: usize,
     mail: Mail,
     id: String,
+}
+
+struct PendingLive {
+    batch: u64,
+    label: String,
+    before: events::EventStore,
+    after: events::EventStore,
+    meta: std::collections::HashMap<String, data::EventMeta>,
+    ops: Vec<week_live::LiveOp>,
 }
 
 /// What an event form was holding when the panel hid without saving it.
@@ -354,7 +368,163 @@ fn clock() -> (i32, u32) {
 }
 
 impl App {
+    fn live_label(&self) -> String {
+        let status = self.panel.week_ui.status.as_deref().unwrap_or("");
+        if status.starts_with("Moved") {
+            "move".into()
+        } else if status.starts_with("Resized") {
+            "resize".into()
+        } else if status == "Duplicated" {
+            "duplicate".into()
+        } else if status == "Deleted" {
+            "delete".into()
+        } else if status == "Saved" {
+            "edit".into()
+        } else if status == "Created" {
+            "create".into()
+        } else {
+            "undo".into()
+        }
+    }
+
+    fn ensure_live_backup(&mut self) -> Result<(), String> {
+        if self.live_backed_up {
+            return Ok(());
+        }
+        let snap = self
+            .panel
+            .store
+            .snapshot()
+            .cloned()
+            .ok_or_else(|| "no live snapshot".to_string())?;
+        let root = week_live::backup_root();
+        let week_start = week_live::visible_week_start(&self.panel);
+        let path = week_live::save_backup(&snap, week_start, &root)?;
+        log(&format!("backup saved: {}", path.display()));
+        self.live_backed_up = true;
+        Ok(())
+    }
+
+    fn dispatch_live(&mut self) {
+        if self.panel.mock || !self.panel.store.is_live() || self.panel.live_busy {
+            return;
+        }
+        if self.panel.events.all() == self.live_seen.all() {
+            return;
+        }
+        let before = self.live_seen.clone();
+        let after = self.panel.events.clone();
+        if let Err(e) = self.ensure_live_backup() {
+            log(&format!("backup failed, write cancelled: {e}"));
+            self.panel.events = before.clone();
+            self.live_seen = before;
+            self.panel.week_ui.undo = None;
+            self.panel.week_ui.undo_rect = None;
+            self.panel.week_ui.status = Some("Not saved: backup failed".into());
+            return;
+        }
+        let label = self.live_label();
+        let calendars = self.panel.store.calendars();
+        let ops = week_live::plan(&before, &after, &self.panel.live_meta, &calendars);
+        if ops.is_empty() {
+            self.live_seen = after;
+            return;
+        }
+        self.live_batch += 1;
+        let batch = self.live_batch;
+        log(&format!(
+            "week live write: {label} batch={batch} ops={}",
+            ops.len()
+        ));
+        self.panel.live_busy = true;
+        self.live_seen = after.clone();
+        self.live_pending = Some(PendingLive {
+            batch,
+            label,
+            before,
+            after,
+            meta: self.panel.live_meta.clone(),
+            ops: ops.clone(),
+        });
+        self.sync.send(sync::Cmd::Live { batch, ops });
+    }
+
+    fn week_live_reply(
+        &mut self,
+        batch: u64,
+        result: Result<Vec<week_live::Created>, WriteErr>,
+    ) {
+        let Some(p) = self.live_pending.take() else {
+            return;
+        };
+        if p.batch != batch {
+            self.live_pending = Some(p);
+            return;
+        }
+        self.panel.live_busy = false;
+        let root = week_live::backup_root();
+        match result {
+            Ok(created) => {
+                log(&format!(
+                    "week live write ok: {} batch={batch} ops={}",
+                    p.label,
+                    p.ops.len()
+                ));
+                if let Err(e) = week_live::append_log(
+                    &root,
+                    &week_live::LogRecord {
+                        label: &p.label,
+                        ops: &p.ops,
+                        before: &p.before,
+                        after: &p.after,
+                        meta: &p.meta,
+                        result: "ok",
+                        error: None,
+                    },
+                ) {
+                    log(&format!("write-log append failed: {e}"));
+                }
+                for c in created {
+                    if let Some(tag) = c.tag {
+                        if self.panel.week_ui.sel.as_deref() == Some(tag.as_str()) {
+                            self.panel.week_ui.sel = Some(c.id.clone());
+                        }
+                    }
+                }
+                self.update();
+            }
+            Err(err) => {
+                log(&format!(
+                    "week live write failed: {} batch={batch}: {err:?}",
+                    p.label
+                ));
+                let err_text = format!("{err:?}");
+                if let Err(e) = week_live::append_log(
+                    &root,
+                    &week_live::LogRecord {
+                        label: &p.label,
+                        ops: &p.ops,
+                        before: &p.before,
+                        after: &p.after,
+                        meta: &p.meta,
+                        result: "error",
+                        error: Some(&err_text),
+                    },
+                ) {
+                    log(&format!("write-log append failed: {e}"));
+                }
+                self.panel.events = p.before.clone();
+                self.live_seen = p.before;
+                self.panel.week_ui.undo = None;
+                self.panel.week_ui.undo_rect = None;
+                self.panel.week_ui.status = Some(week_live::error_line(err).into());
+                self.update();
+            }
+        }
+    }
+
     fn update(&mut self) {
+        self.dispatch_live();
         self.panel.build(&self.gfx);
         let s = self.dpi / 96.0;
         let w = (self.panel.width() * s).ceil() as i32;
@@ -394,42 +564,20 @@ impl App {
     }
 
     fn others(&self, day: i32) -> Vec<Other> {
-        if self.panel.mock {
-            return self
-                .panel
-                .events
-                .on(day)
-                .into_iter()
-                .enumerate()
-                .map(|(idx, e)| Other {
-                    id: Some(e.id.clone()),
-                    idx,
-                    start: if e.all_day { 0 } else { e.start },
-                    end: if e.all_day { 1440 } else { e.end },
-                    title: e.title.clone(),
-                    all_day: e.all_day,
-                })
-                .collect();
-        }
         self.panel
-            .store
-            .days
-            .get(&day)
-            .map(|d| {
-                d.events
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, e)| Other {
-                        id: e.meta.as_ref().map(|m| m.id.clone()),
-                        idx,
-                        start: e.start,
-                        end: e.end,
-                        title: e.title.clone(),
-                        all_day: e.all_day,
-                    })
-                    .collect()
+            .events
+            .on(day)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, e)| Other {
+                id: Some(e.id.clone()),
+                idx,
+                start: if e.all_day { 0 } else { e.start },
+                end: if e.all_day { 1440 } else { e.end },
+                title: e.title.clone(),
+                all_day: e.all_day,
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     fn open_new_event(&mut self) {
@@ -492,32 +640,22 @@ impl App {
         let cals = self.panel.calendars();
         self.fw.seq += 1;
         let seq = self.fw.seq;
-        let (f, rule) = if self.panel.mock {
-            let Some(c) = self.panel.events.get(id).cloned() else {
-                return;
-            };
-            let ev = c.to_data();
-            (Form::edit(&ev, c.day, 0, cals, seq), None)
-        } else {
-            let built = {
-                let found = self.panel.store.days.get(&day).and_then(|d| {
-                    d.events
-                        .iter()
-                        .enumerate()
-                        .find(|(_, e)| e.meta.as_ref().is_some_and(|m| m.id == id))
-                });
-                let Some((idx, e)) = found else {
-                    return;
-                };
-                let rule = e.meta.as_ref().and_then(|m| {
-                    m.recurring
-                        .as_ref()
-                        .map(|master| (m.cal.clone(), master.clone()))
-                });
-                (Form::edit(e, day, idx, cals, seq), rule)
-            };
-            built
+        let Some(c) = self.panel.events.get(id).cloned() else {
+            return;
         };
+        let meta = self.panel.live_meta.get(id).cloned();
+        let check_day = if self.panel.mock { c.day } else { day };
+        let ev = if self.panel.mock {
+            c.to_data()
+        } else {
+            week_live::event_for_form(&c, meta.as_ref())
+        };
+        let rule = meta.as_ref().and_then(|m| {
+            m.recurring
+                .as_ref()
+                .map(|master| (m.cal.clone(), master.clone()))
+        });
+        let f = Form::edit(&ev, check_day, 0, cals, seq);
         if let (Some((cal, master)), true) = (rule, self.panel.store.is_live()) {
             self.sync.send(sync::Cmd::Rule {
                 seq,
@@ -829,7 +967,9 @@ impl App {
     }
 
     fn save_form(&mut self) {
-        if self.panel.mock {
+        let live_week =
+            !self.panel.mock && self.panel.store.is_live() && self.panel.mode == ViewMode::Week;
+        if self.panel.mock || live_week {
             let Some(f) = self.fw.form.as_ref() else {
                 return;
             };
@@ -838,6 +978,12 @@ impl App {
             let start = if f.all_day { 0 } else { f.start };
             let end = if f.all_day { 1440 } else { f.end.min(1440) };
             let week = self.panel.mode == ViewMode::Week;
+            let place = f.place.clone();
+            let tz = f.tz.clone();
+            let recurring = f.recurring.clone();
+            let cal = f.cal.clone();
+            let notes = f.notes.clone();
+            let all_day = f.all_day;
             if week {
                 week_actions::form_before(&mut self.panel);
             }
@@ -854,9 +1000,20 @@ impl App {
                     notes: Some(f.notes.clone()),
                 };
                 let _ = self.panel.events.update_event(&id, patch, events::Scope::This);
+                if live_week {
+                    if let Some(m) = self.panel.live_meta.get_mut(&id) {
+                        m.cal = cal;
+                        m.location = place;
+                        m.tz = tz;
+                        m.recurring = recurring;
+                        m.notes = notes;
+                        m.from = (f.day, start);
+                        m.to = (f.day, end % 1440);
+                    }
+                }
                 Some(id)
             } else {
-                Some(self.panel.events.create(events::NewEvent {
+                let id = self.panel.events.create(events::NewEvent {
                     title,
                     day: f.day,
                     start,
@@ -865,9 +1022,31 @@ impl App {
                     color: f.color,
                     calendar: f.cal.clone(),
                     notes: f.notes.clone(),
-                }))
+                });
+                if live_week {
+                    self.panel.live_meta.insert(
+                        id.clone(),
+                        data::EventMeta {
+                            id: id.clone(),
+                            cal,
+                            recurring,
+                            organizer: None,
+                            guests: 0,
+                            location: place,
+                            notes,
+                            tz,
+                            from: (f.day, start),
+                            to: (f.day + if all_day { 1 } else { 0 }, if all_day { 0 } else { end % 1440 }),
+                        },
+                    );
+                }
+                Some(id)
             };
-            log("mock event saved locally");
+            if self.panel.mock {
+                log("mock event saved locally");
+            } else {
+                log("live event saved locally");
+            }
             if week {
                 let text = if created { "Created" } else { "Saved" };
                 week_actions::form_after(&mut self.panel, text, new_id.as_deref());
@@ -907,7 +1086,9 @@ impl App {
     }
 
     fn delete_form(&mut self) {
-        if self.panel.mock {
+        let live_week =
+            !self.panel.mock && self.panel.store.is_live() && self.panel.mode == ViewMode::Week;
+        if self.panel.mock || live_week {
             let Some(f) = self.fw.form.as_ref() else {
                 return;
             };
@@ -920,7 +1101,11 @@ impl App {
             if let Some(id) = id {
                 let _ = self.panel.events.delete_event(&id, events::Scope::This);
             }
-            log("mock event deleted locally");
+            if self.panel.mock {
+                log("mock event deleted locally");
+            } else {
+                log("live event deleted locally");
+            }
             if week {
                 week_actions::form_after(&mut self.panel, "Deleted", None);
             }
@@ -964,6 +1149,13 @@ impl App {
             if self.mail_reply(&r) {
                 continue;
             }
+            let r = match r {
+                sync::Reply::Week { batch, result } => {
+                    self.week_live_reply(batch, result);
+                    continue;
+                }
+                other => other,
+            };
             let Some(f) = self.fw.form.as_mut() else {
                 continue;
             };
@@ -1288,7 +1480,12 @@ impl App {
         let p = &mut self.panel;
         p.store.set_live(snap);
         let (today, now) = clock();
-        if p.store.refresh(today) && self.visible {
+        let refreshed = p.store.refresh(today);
+        if !p.mock && p.store.is_live() {
+            week_live::sync_panel(p);
+            self.live_seen = p.events.clone();
+        }
+        if refreshed && self.visible {
             if p.today != today {
                 (p.today, p.day) = (today, today);
             }
@@ -2272,6 +2469,10 @@ fn main() {
             draft: None,
             sync,
             drag: week_drag::Drag::default(),
+            live_seen: events::EventStore::default(),
+            live_backed_up: false,
+            live_batch: 0,
+            live_pending: None,
             started_at: GetTickCount64(),
             start_cursor: {
                 let mut pt = POINT::default();

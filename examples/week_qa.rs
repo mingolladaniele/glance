@@ -32,6 +32,8 @@ mod ui;
 mod week_actions;
 #[path = "../src/week_drag.rs"]
 mod week_drag;
+#[path = "../src/week_live.rs"]
+mod week_live;
 
 use std::path::PathBuf;
 

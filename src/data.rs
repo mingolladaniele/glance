@@ -316,6 +316,10 @@ impl Store {
         self.live.is_some()
     }
 
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.live.as_ref()
+    }
+
     pub fn calendars(&self) -> Vec<CalInfo> {
         match &self.live {
             Some(s) => s.calendars.clone(),

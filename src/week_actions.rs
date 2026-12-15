@@ -8,6 +8,7 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 
+use crate::data::EventMeta;
 use crate::events::{EventStore, Scope};
 use crate::ui::week::{WeekBox, WeekGeom, CONTENT_H};
 use crate::ui::{rect, rgb, white, Color, Font, Gfx, Panel, Prim, TEXT};
@@ -160,6 +161,7 @@ pub enum Open {
 #[derive(Clone)]
 pub struct Undo {
     pub store: EventStore,
+    pub meta: Option<std::collections::HashMap<String, EventMeta>>,
 }
 
 #[derive(Default)]
@@ -173,6 +175,7 @@ pub struct State {
     pub undo_rect: Option<D2D_RECT_F>,
     pub open: Option<Open>,
     pending: Option<EventStore>,
+    pending_meta: Option<std::collections::HashMap<String, EventMeta>>,
 }
 
 /// Open the single recurring-scope prompt shared by move, resize and delete.
@@ -190,6 +193,7 @@ pub fn ask_scope(panel: &mut Panel, title: &str, detail: &str, action: PendingAc
 /// Close the recurring prompt without applying its pending action.
 pub fn cancel_prompt(panel: &mut Panel) -> bool {
     panel.week_ui.prompt_action = None;
+    panel.week_ui.pending_meta = None;
     panel.week_ui.prompt.take().is_some()
 }
 
@@ -218,6 +222,9 @@ pub fn resolve_prompt(panel: &mut Panel, choice: u8) -> bool {
 
 /// Commit a move or resize through `EventStore`, with the shared undo history.
 pub fn commit_drag(panel: &mut Panel, p: crate::week_drag::Pending, scope: Scope) {
+    if !panel.mock && panel.live_busy {
+        return;
+    }
     let snapshot = panel.events.clone();
     let result = if p.all_day {
         panel.events.move_event(&p.id, p.day, 0, scope)
@@ -240,6 +247,7 @@ pub fn take_open(panel: &mut Panel) -> Option<Open> {
 /// Snapshot taken before the event form mutates the store.
 pub fn form_before(panel: &mut Panel) {
     panel.week_ui.pending = Some(panel.events.clone());
+    panel.week_ui.pending_meta = (!panel.mock).then(|| panel.live_meta.clone());
 }
 
 /// Close a form edit made in week mode: show the status toast with Undo.
@@ -247,7 +255,8 @@ pub fn form_after(panel: &mut Panel, text: &str, id: Option<&str>) {
     let Some(store) = panel.week_ui.pending.take() else {
         return;
     };
-    panel.week_ui.undo = Some(Undo { store });
+    let meta = panel.week_ui.pending_meta.take();
+    panel.week_ui.undo = Some(Undo { store, meta });
     panel.week_ui.status = Some(text.to_string());
     match id {
         Some(id) => {
@@ -320,13 +329,20 @@ fn scroll_into_view(panel: &mut Panel, id: &str) {
 }
 
 pub fn finish_change(panel: &mut Panel, store: EventStore, text: &str) {
-    panel.week_ui.undo = Some(Undo { store });
+    let meta = (!panel.mock).then(|| panel.live_meta.clone());
+    panel.week_ui.undo = Some(Undo { store, meta });
     panel.week_ui.status = Some(text.to_string());
 }
 
 pub fn undo(panel: &mut Panel) -> bool {
+    if !panel.mock && panel.live_busy {
+        return false;
+    }
     if let Some(u) = panel.week_ui.undo.take() {
         panel.events = u.store;
+        if let Some(meta) = u.meta {
+            panel.live_meta = meta;
+        }
         panel.week_ui.status = None;
         panel.week_ui.undo_rect = None;
         clear_missing_sel(panel);
@@ -336,8 +352,18 @@ pub fn undo(panel: &mut Panel) -> bool {
 }
 
 fn duplicate(panel: &mut Panel, id: &str) {
+    if !panel.mock && panel.live_busy {
+        return;
+    }
     let snap = panel.events.clone();
     if let Ok(new_id) = panel.events.duplicate_event(id) {
+        if !panel.mock {
+            if let Some(m) = panel.live_meta.get(id).cloned() {
+                let mut m = m;
+                m.id = new_id.clone();
+                panel.live_meta.insert(new_id.clone(), m);
+            }
+        }
         finish_change(panel, snap, "Duplicated");
         scroll_into_view(panel, &new_id);
         panel.week_ui.sel = Some(new_id);
@@ -345,6 +371,9 @@ fn duplicate(panel: &mut Panel, id: &str) {
 }
 
 fn begin_delete(panel: &mut Panel, id: &str) {
+    if !panel.mock && panel.live_busy {
+        return;
+    }
     let Some(e) = panel.events.get(id).cloned() else {
         return;
     };
@@ -376,6 +405,9 @@ fn delete_now(panel: &mut Panel, id: &str, scope: Scope) {
 }
 
 fn open_edit(panel: &mut Panel, id: &str, box_day: Option<i32>) {
+    if !panel.mock && panel.live_busy {
+        return;
+    }
     let event = panel.events.get(id);
     if event.is_some_and(|e| e.readonly) {
         return;
@@ -809,6 +841,18 @@ pub fn draw_status(panel: &mut Panel, gfx: &Gfx, right: f32) {
         panel.week_ui.undo_rect = None;
         return;
     };
+    if panel.week_ui.undo.is_none() {
+        panel.week_ui.undo_rect = None;
+        push_text(
+            panel,
+            rect(right - gfx.measure(Font::Small, &status) - 2.0, 10.0, right - 2.0, 38.0),
+            &status,
+            Font::Small,
+            white(221.0 / 255.0),
+            true,
+        );
+        return;
+    }
     let label = format!("{status} ·");
     let lw = gfx.measure(Font::Small, &label);
     let uw = gfx.measure(Font::Small, "Undo");

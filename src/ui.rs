@@ -751,6 +751,8 @@ pub struct Panel {
     pub mode: ViewMode,
     pub mock: bool,
     pub events: EventStore,
+    pub live_meta: std::collections::HashMap<String, crate::data::EventMeta>,
+    pub live_busy: bool,
     pub week_scroll: f32,
     pub week_geom: week::WeekGeom,
     pub week_boxes: Vec<week::WeekBox>,
