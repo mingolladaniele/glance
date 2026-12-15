@@ -58,13 +58,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
     GetWindowRect, GetWindowThreadProcessId, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, HWND_TOPMOST, IDC_ARROW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
-    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS,
+    IDC_SIZEALL, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::data::{Mail, Task};
@@ -82,6 +83,7 @@ const TIMER_FADE: usize = 1;
 const TIMER_POLL: usize = 2;
 const TIMER_HOVER: usize = 3;
 const TIMER_LEAVE: usize = 4;
+const TIMER_DRAG: usize = 5;
 const HOVER_OPEN_MS: u32 = 400;
 const HOVER_CLOSE_MS: u64 = 300;
 const NIN_POPUPOPEN: u32 = NIN_SELECT + 6;
@@ -1225,11 +1227,25 @@ impl App {
     fn click(&mut self, pos: (f32, f32)) {
         let hit = self.panel.hits_at(Some(pos)).last().copied();
         let mode = self.panel.mode;
+        if self.panel.week_prompt.is_some() {
+            if let Some(Hit::WeekPrompt(i)) = hit {
+                self.drag.resolve_prompt(&mut self.panel, i);
+                self.update();
+            }
+            return;
+        }
         if form_away(self.fw.form.is_some(), hit) != Away::None {
             self.close_form(false);
         }
         self.panel.focus = hit == Some(Hit::Add);
         if hit.is_none() && mode == ViewMode::Week && week_actions::click(&mut self.panel, pos) {
+            self.update();
+            return;
+        }
+        if hit == Some(Hit::WeekUndo) {
+            if self.drag.undo(&mut self.panel) {
+                log("week edit undone");
+            }
             self.update();
             return;
         }
@@ -1465,6 +1481,11 @@ impl App {
 
     fn key(&mut self, vk: u16) {
         if vk == VK_ESCAPE.0 {
+            if self.drag.cancel(&mut self.panel) {
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_DRAG) };
+                self.update();
+                return;
+            }
             if self.fw.form.is_some() {
                 self.close_form(false);
             } else if self.panel.mail_view.is_some() {
@@ -1700,6 +1721,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => handled(with_app(|a| {
             let pos = a.mouse(lp);
             if a.drag.active() {
+                a.panel.mouse = Some(pos);
                 if a.drag.pointer_move(&mut a.panel, pos) {
                     a.update();
                 }
@@ -1728,8 +1750,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         })),
         WM_LBUTTONDOWN => handled(with_app(|a| {
             let pos = a.mouse(lp);
-            if a.panel.mode == ViewMode::Week && a.drag.pointer_down(&a.panel, pos) {
-                return;
+            if a.panel.mode == ViewMode::Week {
+                a.pin();
+                if a.drag.pointer_down(&a.panel, pos) {
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), TIMER_DRAG, 16, None);
+                    }
+                    return;
+                }
             }
             a.pin();
             a.click(pos);
@@ -1737,7 +1765,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => handled(with_app(|a| {
             if a.drag.active() {
                 let pos = a.mouse(lp);
-                if a.drag.pointer_up(&mut a.panel, pos) {
+                a.panel.mouse = Some(pos);
+                let changed = a.drag.pointer_up(&mut a.panel, pos);
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_DRAG) };
+                if changed {
                     a.update();
                 }
             }
@@ -1776,6 +1807,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             TIMER_LEAVE => a.hover_tick(),
+            TIMER_DRAG => {
+                if a.drag.tick(&mut a.panel) {
+                    a.update();
+                }
+            }
             TIMER_POLL if a.panel.store.refresh(a.panel.today) => {
                 a.panel.fading.clear();
                 a.update();
@@ -1784,6 +1820,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         })),
         sync::WM_DATA => handled(with_app(|a| a.data_arrived())),
         sync::WM_REPLY => handled(with_app(|a| a.replies())),
+        WM_SETCURSOR if (lp.0 & 0xffff) as u32 == 1 => {
+            let id = with_app(|a| match a.panel.week_cursor {
+                ui::week::Cursor::Move => IDC_SIZEALL,
+                ui::week::Cursor::Resize => IDC_SIZENS,
+                ui::week::Cursor::Arrow => IDC_ARROW,
+            })
+            .unwrap_or(IDC_ARROW);
+            unsafe {
+                let _ = SetCursor(Some(LoadCursorW(None, id).unwrap_or_default()));
+            }
+            Some(LRESULT(1))
+        }
         WM_DPICHANGED => Some(LRESULT(0)),
         WM_QUERYENDSESSION => {
             log("query end session");

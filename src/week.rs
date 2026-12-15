@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use super::{rect, rgb, white, Color, Font, Gfx, Hit, Panel, Prim, HOVER, NOW};
 use crate::data::civil_from_days;
 use crate::events::CalEvent;
+use crate::week_drag::{self, DragKind};
 
 pub const WEEK_W: f32 = 840.0;
 pub const RIGHT_MARGIN: f32 = 10.0;
@@ -39,6 +40,15 @@ const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sa
 const MONTHS_SHORT: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
+
+/// Pointer cursor requested by the week view (resize edges, drag body).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Cursor {
+    #[default]
+    Arrow,
+    Move,
+    Resize,
+}
 
 /// Pure geometry of a rendered week. Stored on the panel so phase 2 modules can
 /// map pointer positions to days and minutes without re-deriving layout.
@@ -338,6 +348,7 @@ impl Panel {
             scroll: self.week_scroll,
         };
         self.week_geom = geom;
+        let overlay = self.week_overlay.clone();
         self.prims.clear();
         self.hits.clear();
         self.week_boxes.clear();
@@ -401,6 +412,11 @@ impl Panel {
             for (k, e) in all_day.iter().take(MAX_EXTRA_ALL_DAY + 1).enumerate() {
                 let top = super::HEAD_H + ALLDAY_TOP + k as f32 * ALLDAY_STEP;
                 let r = rect(x + 2.0, top, x + col_w - 1.0, top + ALLDAY_H);
+                if overlay.as_ref().is_some_and(|ov| ov.origin_id == e.id) {
+                    self.prims
+                        .push(Prim::Fill(r, 4.0, mix_color(e.color, 0.12, 1.0)));
+                    continue;
+                }
                 let rect_box = self.draw_week_block(gfx, e, day, r, 1, false);
                 self.week_boxes.push(WeekBox {
                     rect: rect_box,
@@ -463,8 +479,16 @@ impl Panel {
         for (i, list) in columns.iter().enumerate() {
             let day = week_start + i as i32;
             let x = geom.col_x(i);
-            let timed: Vec<CalEvent> = list.iter().filter(|e| e.timed()).cloned().collect();
-            let items: Vec<LaneItem> = timed
+            let mut timed: Vec<CalEvent> = list.iter().filter(|e| e.timed()).cloned().collect();
+            // While a drag is running the destination column reflows around the
+            // snapped slot and the source block is hidden (same day) or dimmed.
+            let drop_here = overlay
+                .as_ref()
+                .is_some_and(|ov| !ov.all_day && ov.dest_day == day);
+            if let Some(ov) = overlay.as_ref().filter(|_| drop_here) {
+                timed.retain(|e| e.id != ov.origin_id);
+            }
+            let mut items: Vec<LaneItem> = timed
                 .iter()
                 .map(|e| LaneItem {
                     start: e.start as f32,
@@ -472,8 +496,18 @@ impl Panel {
                     index: 0,
                 })
                 .collect();
+            if let Some(ov) = overlay.as_ref().filter(|_| drop_here) {
+                items.push(LaneItem {
+                    start: ov.a as f32,
+                    end: ov.b as f32,
+                    index: timed.len(),
+                });
+            }
             let places = lanes(&items);
             for p in places {
+                if p.index >= timed.len() {
+                    continue;
+                }
                 let e = &timed[p.index];
                 let h = event_height(e.end - e.start);
                 let top = vp_top + event_top(e.start) - self.week_scroll;
@@ -481,6 +515,11 @@ impl Panel {
                 let right =
                     x + col_w - col_w * (p.count - p.lane - 1) as f32 / p.count as f32 - 1.0;
                 let r = rect(left, top, right, top + h);
+                if overlay.as_ref().is_some_and(|ov| ov.origin_id == e.id) {
+                    self.prims
+                        .push(Prim::Fill(r, 4.0, mix_color(e.color, 0.12, 1.0)));
+                    continue;
+                }
                 let rect_box = self.draw_week_block(gfx, e, day, r, p.count, true);
                 timed_boxes.push(WeekBox {
                     rect: rect_box,
@@ -508,6 +547,13 @@ impl Panel {
         self.week_boxes.extend(timed_boxes);
         self.content_h = 0.0;
         self.in_content = false;
+        self.week_cursor = self.cursor_for(overlay.as_ref());
+        if let Some(ov) = overlay.as_ref() {
+            self.draw_week_overlay(gfx, ov);
+        }
+        if let Some(prompt) = self.week_prompt.clone() {
+            self.draw_week_prompt(gfx, &prompt);
+        }
     }
 
     /// Draw one event block (all-day or timed) and return its interactive rect.
@@ -602,9 +648,237 @@ impl Panel {
             self.prims
                 .push(Prim::Stroke(r, 4.0, white(144.0 / 255.0)));
         }
+        // Resize handles: thin bars hugging the outer edges, so the title in the
+        // middle of the block stays clear. Short (15 min) blocks have none.
+        if hover && timed && !e.readonly && height >= week_drag::MIN_HANDLE_H {
+            let band = week_drag::handle_band(height);
+            let inset = ((r.right - r.left) * 0.36).max(6.0);
+            let l = r.left + inset;
+            let rr = r.right - inset;
+            if rr > l {
+                let ty = r.top + (band * 0.5).min(1.5);
+                let by = r.bottom - (band * 0.5).min(1.5);
+                self.prims
+                    .push(Prim::Fill(rect(l, ty - 0.5, rr, ty + 0.5), 0.0, white(0.88)));
+                self.prims
+                    .push(Prim::Fill(rect(l, by - 0.5, rr, by + 0.5), 0.0, white(0.88)));
+            }
+        }
         self.prims.push(Prim::PopClip);
         r
     }
+
+    /// Cursor the week view wants under `self.mouse` (or while dragging).
+    fn cursor_for(&self, overlay: Option<&week_drag::Overlay>) -> Cursor {
+        if let Some(ov) = overlay {
+            return if ov.kind == DragKind::Move {
+                Cursor::Move
+            } else {
+                Cursor::Resize
+            };
+        }
+        let Some((mx, my)) = self.mouse else {
+            return Cursor::Arrow;
+        };
+        for b in self.week_boxes.iter().rev() {
+            if !b.contains(mx, my) {
+                continue;
+            }
+            if b.readonly {
+                return Cursor::Arrow;
+            }
+            if !b.all_day && week_drag::handle_at(b, (mx, my)).is_some() {
+                return Cursor::Resize;
+            }
+            return Cursor::Move;
+        }
+        Cursor::Arrow
+    }
+
+    /// Ghost, dashed drop slot and time readout for an active drag.
+    fn draw_week_overlay(&mut self, gfx: &Gfx, ov: &week_drag::Overlay) {
+        let vp = rect(0.0, self.week_geom.vp_top, self.width(), self.height);
+        self.prims.push(Prim::PushClip(vp));
+        self.dashed_rect(ov.target);
+        let g = ov.ghost;
+        self.prims.push(Prim::Fill(
+            rect(g.left - 1.0, g.top + 1.0, g.right + 1.0, g.bottom + 2.0),
+            4.0,
+            [0.0, 0.0, 0.0, 0.22],
+        ));
+        let bg = overlay_bg(ov.color);
+        self.prims.push(Prim::Fill(g, 4.0, bg));
+        self.prims.push(Prim::Fill(
+            rect(g.left, g.top, g.left + 3.0, g.bottom),
+            1.5,
+            bar_color(ov.color, 1.0, 1.0),
+        ));
+        let height = g.bottom - g.top;
+        let width = g.right - g.left;
+        let split = width < self.week_geom.col_w * 0.75;
+        if ov.all_day {
+            self.text(
+                rect(g.left + 8.0, g.top + 1.0, g.right - 4.0, g.top + 16.0),
+                ov.title.clone(),
+                Font::EventTitle,
+                white(1.0),
+            );
+        } else if height <= 14.0 {
+            self.text(
+                rect(g.left + 4.0, g.top, g.right - 2.0, g.top + 10.0),
+                ov.title.clone(),
+                Font::Micro,
+                white(1.0),
+            );
+        } else {
+            let font = if split {
+                Font::Tiny
+            } else {
+                Font::EventTitle
+            };
+            let left = g.left + if split { 6.0 } else { 8.0 };
+            let inner_w = (g.right - 3.0 - left).max(1.0);
+            let line_h = gfx.para_height(font, "Ag", 500.0);
+            let lines = (((height - 5.0) / line_h).floor()).max(1.0) as usize;
+            let shown = fit_wrapped(gfx, font, &ov.title, inner_w, lines, line_h);
+            let top = g.top + if split { 1.0 } else { 2.0 };
+            if lines == 1 {
+                self.text(
+                    rect(left, top, left + inner_w, top + line_h),
+                    shown,
+                    font,
+                    white(1.0),
+                );
+            } else {
+                self.para(
+                    rect(left, top, left + inner_w, top + lines as f32 * line_h),
+                    shown,
+                    font,
+                    white(1.0),
+                );
+            }
+        }
+        self.prims.push(Prim::PopClip);
+        let lw = gfx.measure(Font::Small, &ov.label);
+        let bw = lw + 16.0;
+        let bh = 22.0;
+        let x = (ov.pointer.0 + 50.0).clamp(4.0, (self.width() - 4.0 - bw).max(4.0));
+        let y = (ov.pointer.1 - 37.0).clamp(48.0, (self.height - 4.0 - bh).max(48.0));
+        let r = rect(x, y, x + bw, y + bh);
+        self.prims.push(Prim::Fill(
+            r,
+            5.0,
+            [32.0 / 255.0, 32.0 / 255.0, 33.0 / 255.0, 1.0],
+        ));
+        self.prims.push(Prim::Stroke(r, 5.0, white(54.0 / 255.0)));
+        self.text(
+            rect(x + 8.0, y + 4.0, x + bw - 8.0, y + 18.0),
+            ov.label.clone(),
+            Font::Small,
+            white(1.0),
+        );
+    }
+
+    fn dashed_rect(&mut self, r: D2D_RECT_F) {
+        if r.bottom - r.top < 2.0 || r.right - r.left < 2.0 {
+            return;
+        }
+        let c = white(0.9);
+        let step = 7.0;
+        let mut x = r.left;
+        while x < r.right {
+            let x2 = (x + 4.0).min(r.right);
+            self.prims.push(Prim::Fill(rect(x, r.top, x2, r.top + 1.0), 0.0, c));
+            self.prims
+                .push(Prim::Fill(rect(x, r.bottom - 1.0, x2, r.bottom), 0.0, c));
+            x += step;
+        }
+        let mut y = r.top;
+        while y < r.bottom {
+            let y2 = (y + 4.0).min(r.bottom);
+            self.prims.push(Prim::Fill(rect(r.left, y, r.left + 1.0, y2), 0.0, c));
+            self.prims
+                .push(Prim::Fill(rect(r.right - 1.0, y, r.right, y2), 0.0, c));
+            y += step;
+        }
+    }
+
+    /// Modal question for recurring events: Cancel / This event / All events.
+    fn draw_week_prompt(&mut self, gfx: &Gfx, p: &week_drag::Prompt) {
+        let w = self.width();
+        let h = self.height;
+        self.in_content = false;
+        self.prims
+            .push(Prim::Fill(rect(0.0, 0.0, w, h), 0.0, [0.0, 0.0, 0.0, 0.31]));
+        let labels = ["Cancel", "This event", "All events"];
+        let bw: Vec<f32> = labels
+            .iter()
+            .map(|s| gfx.measure(Font::Small, s) + 18.0)
+            .collect();
+        let gap = 8.0;
+        let btn_h = 28.0;
+        let btns_w: f32 = bw.iter().sum::<f32>() + gap * 2.0;
+        let tw = gfx.measure(Font::BodyBold, &p.title);
+        let dw = gfx.measure(Font::Small, &p.detail);
+        let inner_w = tw.max(dw).max(btns_w);
+        let box_w = (inner_w + 32.0).ceil();
+        let box_h = 16.0 + 19.0 + 4.0 + 17.0 + 12.0 + btn_h + 16.0;
+        let x = ((w - box_w) / 2.0).floor();
+        let y = ((h - box_h) / 2.0 - 8.0).floor();
+        let r = rect(x, y, x + box_w, y + box_h);
+        self.prims.push(Prim::Fill(
+            rect(r.left - 1.0, r.top - 1.0, r.right + 1.0, r.bottom + 1.0),
+            9.0,
+            white(0.12),
+        ));
+        self.prims
+            .push(Prim::Fill(r, 8.0, [41.0 / 255.0, 41.0 / 255.0, 42.0 / 255.0, 1.0]));
+        self.prims.push(Prim::Stroke(r, 8.0, white(0.13)));
+        self.text(
+            rect(x + 16.0, y + 14.0, x + box_w - 16.0, y + 33.0),
+            p.title.clone(),
+            Font::BodyBold,
+            white(1.0),
+        );
+        self.text(
+            rect(x + 16.0, y + 37.0, x + box_w - 16.0, y + 54.0),
+            p.detail.clone(),
+            Font::Small,
+            white(0.85),
+        );
+        let mut bx = x + 16.0;
+        let by = y + box_h - 16.0 - btn_h;
+        for (i, label) in labels.iter().enumerate() {
+            let br = rect(bx, by, bx + bw[i], by + btn_h);
+            let on = self.hov(&br);
+            if on {
+                self.prims.push(Prim::Fill(br, 4.0, white(0.08)));
+            }
+            if i == 0 {
+                self.prims.push(Prim::Stroke(br, 4.0, white(0.85)));
+            }
+            self.text(
+                rect(bx + 9.0, by, bx + bw[i] - 4.0, by + btn_h),
+                *label,
+                Font::Small,
+                rgb(0x92d8ff, 1.0),
+            );
+            self.hit(br, Hit::WeekPrompt(i as u8));
+            bx += bw[i] + gap;
+        }
+    }
+}
+
+/// `color-mix(in srgb, <event> 40%, #202020)` for the follow block.
+fn overlay_bg(hex: u32) -> Color {
+    let c = scale_color(hex, 1.0);
+    let base = 32.0 / 255.0;
+    [
+        0.4 * c[0] + 0.6 * base,
+        0.4 * c[1] + 0.6 * base,
+        0.4 * c[2] + 0.6 * base,
+        1.0,
+    ]
 }
 
 #[cfg(test)]

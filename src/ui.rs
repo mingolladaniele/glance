@@ -31,6 +31,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::data::{CalInfo, duration, hm, weekday, Store};
 use crate::events::{CalEvent, EventStore};
+use crate::week_drag;
 
 #[path = "week.rs"]
 pub mod week;
@@ -98,6 +99,8 @@ pub enum Hit {
     MailBack,
     MailGmail,
     MailLink(usize),
+    WeekUndo,
+    WeekPrompt(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -660,6 +663,10 @@ pub struct Panel {
     pub week_scroll: f32,
     pub week_geom: week::WeekGeom,
     pub week_boxes: Vec<week::WeekBox>,
+    pub week_overlay: Option<week_drag::Overlay>,
+    pub week_status: Option<String>,
+    pub week_prompt: Option<week_drag::Prompt>,
+    pub week_cursor: week::Cursor,
     pub store: Store,
     pub today: i32,
     pub now: u32,
@@ -1042,6 +1049,41 @@ impl Panel {
             Font::Day,
             TEXT,
         );
+        if self.mode == ViewMode::Week {
+            if let Some(status) = self.week_status.clone() {
+                let tw = gfx.measure(Font::Small, &status);
+                let sep = gfx.measure(Font::Small, " · ");
+                let uw = gfx.measure(Font::Small, "Undo");
+                let right = day_r.left - 10.0;
+                let undo_l = right - uw - 8.0;
+                let sep_l = undo_l - sep;
+                let text_l = (sep_l - tw).max(16.0 + gfx.measure(Font::Day, &week::week_title(self.day)) + 12.0);
+                let undo_r = rect(undo_l, 8.0, right, 40.0);
+                let on = self.hov(&undo_r);
+                if on {
+                    self.prims.push(Prim::Fill(undo_r, 4.0, HOVER));
+                }
+                self.text(
+                    rect(text_l, 10.0, sep_l, 38.0),
+                    status,
+                    Font::Small,
+                    white(0.85),
+                );
+                self.text(
+                    rect(sep_l, 10.0, undo_l, 38.0),
+                    " · ",
+                    Font::Small,
+                    white(0.45),
+                );
+                self.text(
+                    rect(undo_l + 4.0, 10.0, right - 4.0, 38.0),
+                    "Undo",
+                    Font::Small,
+                    rgb(0x92d8ff, 1.0),
+                );
+                self.hit(undo_r, Hit::WeekUndo);
+            }
+        }
         self.tab(day_r, "Day", self.mode == ViewMode::Day, Hit::ModeDay);
         self.tab(week_r, "Week", self.mode == ViewMode::Week, Hit::ModeWeek);
         self.icon_button(prev_r, Ic::Prev, 14.0, Hit::Prev, TEXT3, HOVER);
