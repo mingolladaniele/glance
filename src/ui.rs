@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -387,9 +387,101 @@ impl Gfx {
         r
     }
 
+    #[cfg(debug_assertions)]
+    #[allow(dead_code)]
+    pub fn render_to_bmp(
+        &mut self,
+        prims: &[Prim],
+        clip: D2D_RECT_F,
+        size: D2D_SIZE_U,
+        dpi: f32,
+        path: &str,
+    ) -> Result<()> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+        };
+        unsafe {
+            let (w, h) = (size.width as i32, size.height as i32);
+            let memdc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0,
+                    biSizeImage: (w * h * 4) as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbmp: HBITMAP = CreateDIBSection(
+                Some(memdc),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )?;
+            SelectObject(memdc, HGDIOBJ(hbmp.0));
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt = self.factory.CreateDCRenderTarget(&props)?;
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            rt.BindDC(HDC(memdc.0), &rc)?;
+            rt.SetDpi(dpi, dpi);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = rt.CreateSolidColorBrush(&d2d_color(TEXT), None)?;
+            let r = self.paint(&rt, &brush, prims, clip);
+            drop(brush);
+            drop(rt);
+            r?;
+            let pixels = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            let mut out = Vec::with_capacity(54 + pixels.len());
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&((54 + pixels.len()) as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&(-h).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&32u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+            out.extend_from_slice(&2835i32.to_le_bytes());
+            out.extend_from_slice(&2835i32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(pixels);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            let _ = DeleteDC(memdc);
+            std::fs::write(path, out).map_err(windows::core::Error::from)?;
+            Ok(())
+        }
+    }
+
     unsafe fn paint(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         prims: &[Prim],
         clip: D2D_RECT_F,

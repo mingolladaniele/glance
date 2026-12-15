@@ -766,7 +766,7 @@ impl Panel {
         }
         self.prims.push(Prim::PopClip);
         let lw = gfx.measure(Font::Small, &ov.label);
-        let bw = lw + 16.0;
+        let bw = lw + 20.0;
         let bh = 22.0;
         let x = (ov.pointer.0 + 50.0).clamp(4.0, (self.width() - 4.0 - bw).max(4.0));
         let y = (ov.pointer.1 - 37.0).clamp(48.0, (self.height - 4.0 - bh).max(48.0));

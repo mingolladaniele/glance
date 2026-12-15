@@ -352,11 +352,10 @@ fn begin_delete(panel: &mut Panel, id: &str) {
         return;
     }
     if e.series.is_some() {
-        let detail = format!("{} · {}", e.title, e.day);
         ask_scope(
             panel,
             "Delete recurring event?",
-            &detail,
+            &e.title,
             PendingAction::Delete { id: e.id.clone() },
         );
         return;
@@ -818,7 +817,7 @@ pub fn draw_status(panel: &mut Panel, gfx: &Gfx, right: f32) {
     panel.week_ui.undo_rect = Some(btn);
     push_text(
         panel,
-        rect(btn.left - lw - 3.0, 10.0, btn.left - 3.0, 38.0),
+        rect(btn.left - lw - 4.0, 10.0, btn.left - 2.0, 38.0),
         &label,
         Font::Small,
         white(221.0 / 255.0),
@@ -1243,7 +1242,7 @@ mod tests {
         ));
         assert_eq!(p.events.all().len(), before);
         let d = p.week_ui.prompt.clone().unwrap();
-        assert!(d.detail.starts_with("Team stand-up · "));
+        assert_eq!(d.detail, "Team stand-up");
         assert!(key(&mut p, VK_ESCAPE));
         assert!(p.week_ui.prompt.is_none());
         assert_eq!(p.events.all().len(), before);
