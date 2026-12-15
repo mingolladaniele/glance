@@ -1,20 +1,21 @@
 //! Phase 2a: pointer drag, resize and cross-day move in the Week view.
 //!
-//! Owns gesture state (pending press, active drag, recurring prompt, last undo
-//! snapshot). It reads layout from `Panel::week_boxes` / `Panel::week_geom`,
-//! writes the render state (`Panel::week_overlay`, `Panel::week_status`,
-//! `Panel::week_prompt`) and commits through `EventStore::move_event` /
-//! `EventStore::resize_event`. Main forwards `WM_LBUTTONDOWN`, `WM_MOUSEMOVE`,
-//! `WM_LBUTTONUP`, `WM_TIMER` (edge scroll) and Escape here in week mode.
+//! Owns gesture state and preview geometry. It reads layout from
+//! `Panel::week_boxes` / `Panel::week_geom`, writes `Panel::week_overlay` and
+//! commits through `week_actions`, which owns the single undo history, status
+//! line and recurring-scope prompt shared with duplicate, delete and edit.
+//! Main forwards `WM_LBUTTONDOWN`, `WM_MOUSEMOVE`, `WM_LBUTTONUP`, `WM_TIMER`
+//! (edge scroll) and Escape here in week mode.
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::data::hm;
-use crate::events::{EventStore, Scope};
+use crate::events::Scope;
 use crate::ui::week::{
     event_height, lanes, short_weekday, LaneItem, WeekBox, WeekGeom, HOUR_H,
 };
 use crate::ui::Panel;
+use crate::week_actions;
 
 /// Pointer movement before a press becomes a drag (matches the prototype).
 pub const DRAG_THRESHOLD: f32 = 3.0;
@@ -64,11 +65,8 @@ pub struct Overlay {
 }
 
 /// Recurring-event question ("This event" / "All events").
-#[derive(Clone, Debug, PartialEq)]
-pub struct Prompt {
-    pub title: String,
-    pub detail: String,
-}
+/// The prompt itself, its pending action and the single undo history live in
+/// `week_actions`.
 
 #[derive(Clone, Debug)]
 struct Gesture {
@@ -88,24 +86,18 @@ struct Gesture {
 }
 
 #[derive(Clone, Debug)]
-struct Pending {
-    kind: DragKind,
-    id: String,
-    day: i32,
-    a: u32,
-    b: u32,
-    all_day: bool,
-}
-
-struct History {
-    store: EventStore,
+pub struct Pending {
+    pub kind: DragKind,
+    pub id: String,
+    pub day: i32,
+    pub a: u32,
+    pub b: u32,
+    pub all_day: bool,
 }
 
 #[derive(Default)]
 pub struct Drag {
     gesture: Option<Gesture>,
-    pending: Option<Pending>,
-    history: Option<History>,
 }
 
 // ---------------------------------------------------------------------------
@@ -219,7 +211,10 @@ impl Drag {
     /// Arm a drag when `pos` is on an editable event or its top/bottom handle.
     /// Returns true when the press is consumed.
     pub fn pointer_down(&mut self, panel: &Panel, pos: (f32, f32)) -> bool {
-        if self.gesture.is_some() || panel.week_prompt.is_some() {
+        if self.gesture.is_some()
+            || panel.week_ui.prompt.is_some()
+            || panel.week_ui.menu.is_some()
+        {
             return false;
         }
         let Some(b) = panel
@@ -264,7 +259,7 @@ impl Drag {
 
     /// Update the preview for an active drag; true means a redraw is needed.
     pub fn pointer_move(&mut self, panel: &mut Panel, pos: (f32, f32)) -> bool {
-        if panel.week_prompt.is_some() {
+        if panel.week_ui.prompt.is_some() {
             return false;
         }
         let Some(g) = self.gesture.as_mut() else {
@@ -290,7 +285,7 @@ impl Drag {
         let Some(g) = self.gesture.as_ref() else {
             return false;
         };
-        if !g.started || g.all_day || panel.week_prompt.is_some() {
+        if !g.started || g.all_day || panel.week_ui.prompt.is_some() {
             return false;
         }
         let top = panel.week_geom.vp_top;
@@ -313,7 +308,7 @@ impl Drag {
 
     /// Commit the drag through `EventStore`; true means the view changed.
     pub fn pointer_up(&mut self, panel: &mut Panel, pos: (f32, f32)) -> bool {
-        if panel.week_prompt.is_some() {
+        if panel.week_ui.prompt.is_some() {
             return false;
         }
         let Some(g) = self.gesture.take() else {
@@ -345,79 +340,29 @@ impl Drag {
             .get(&g.id)
             .is_some_and(|e| e.series.is_some())
         {
-            panel.week_prompt = Some(Prompt {
-                title: "Change recurring event?".to_string(),
-                detail: format!("{} · {}", g.title, readout(ov.dest_day, ov.a, ov.b, g.all_day)),
-            });
-            self.pending = Some(pending);
+            week_actions::ask_scope(
+                panel,
+                "Change recurring event?",
+                &format!(
+                    "{} · {}",
+                    g.title,
+                    readout(ov.dest_day, ov.a, ov.b, g.all_day)
+                ),
+                week_actions::PendingAction::Drag(pending),
+            );
             return true;
         }
-        self.commit(panel, pending, Scope::This);
+        week_actions::commit_drag(panel, pending, Scope::This);
         true
     }
 
-    /// Answer the recurring prompt: 0 cancel, 1 this event, 2 all events.
-    pub fn resolve_prompt(&mut self, panel: &mut Panel, choice: u8) -> bool {
-        if panel.week_prompt.take().is_none() {
-            return false;
-        }
-        let Some(p) = self.pending.take() else {
-            return true;
-        };
-        if choice > 0 {
-            let scope = if choice >= 2 {
-                Scope::Series
-            } else {
-                Scope::This
-            };
-            self.commit(panel, p, scope);
-        }
-        true
-    }
-
-    /// Restore the snapshot taken before the last move or resize.
-    pub fn undo(&mut self, panel: &mut Panel) -> bool {
-        let Some(h) = self.history.take() else {
-            return false;
-        };
-        self.gesture = None;
-        self.pending = None;
-        panel.events = h.store;
-        panel.week_overlay = None;
-        panel.week_prompt = None;
-        panel.week_status = None;
-        true
-    }
-
-    /// Escape: drop an active drag or close the recurring prompt. True when
-    /// something was cancelled.
+    /// Escape: drop an active drag. True when something was cancelled.
     pub fn cancel(&mut self, panel: &mut Panel) -> bool {
-        if panel.week_prompt.take().is_some() {
-            self.pending = None;
-            return true;
-        }
         if self.gesture.take().is_some() {
             panel.week_overlay = None;
             return true;
         }
         false
-    }
-
-    fn commit(&mut self, panel: &mut Panel, p: Pending, scope: Scope) {
-        let snapshot = panel.events.clone();
-        let result = if p.all_day {
-            panel.events.move_event(&p.id, p.day, 0, scope)
-        } else if p.kind == DragKind::Move {
-            panel.events.move_event(&p.id, p.day, p.a, scope)
-        } else {
-            panel.events.resize_event(&p.id, p.a, p.b, scope)
-        };
-        if result.is_ok() {
-            self.history = Some(History { store: snapshot });
-            panel.week_status = Some(status_text(
-                p.kind, p.day, p.a, p.b, p.all_day,
-            ));
-        }
     }
 }
 
@@ -748,11 +693,11 @@ mod tests {
         assert!(p.week_overlay.is_none());
         let e = p.events.get(id).unwrap();
         assert_eq!((e.day, e.start, e.end), (mock::monday() + 2, 660, 705));
-        assert_eq!(p.week_status.as_deref(), Some("Moved to Wed 11:00"));
-        assert!(d.undo(&mut p));
+        assert_eq!(p.week_ui.status.as_deref(), Some("Moved to Wed 11:00"));
+        assert!(week_actions::undo(&mut p));
         let e = p.events.get(id).unwrap();
         assert_eq!((e.day, e.start, e.end), (mock::today(), 960, 1005));
-        assert!(p.week_status.is_none());
+        assert!(p.week_ui.status.is_none());
     }
 
     #[test]
@@ -764,8 +709,10 @@ mod tests {
         assert!(d.pointer_down(&p, (px, py)));
         assert!(!d.pointer_move(&mut p, (px + 1.0, py + 1.0)));
         assert!(p.week_overlay.is_none());
-        assert!(!d.pointer_up(&mut p, (px + 1.0, py + 1.0)));
-        assert!(p.week_status.is_none());
+        // Releasing under the threshold is a click: it selects, never moves.
+        assert!(d.pointer_up(&mut p, (px + 1.0, py + 1.0)));
+        assert_eq!(p.week_ui.sel.as_deref(), Some("mock-product-sync"));
+        assert!(p.week_ui.status.is_none());
         assert_eq!(p.events.get("mock-product-sync").unwrap().start, 960);
     }
 
@@ -788,8 +735,8 @@ mod tests {
         assert!(d.pointer_up(&mut p, (x, edge_y + dy)));
         let e = p.events.get(id).unwrap();
         assert_eq!((e.start, e.end), (840, 975));
-        assert_eq!(p.week_status.as_deref(), Some("Resized to Tue 14:00 – 16:15"));
-        assert!(d.undo(&mut p));
+        assert_eq!(p.week_ui.status.as_deref(), Some("Resized to Tue 14:00 – 16:15"));
+        assert!(week_actions::undo(&mut p));
         assert_eq!(p.events.get(id).unwrap().end, 930);
     }
 
@@ -837,8 +784,8 @@ mod tests {
         assert!(d.pointer_up(&mut p, (tx, ay + 200.0)));
         let e = p.events.get("mock-marta").unwrap();
         assert_eq!((e.day, e.all_day, e.start, e.end), (mock::monday() + 3, true, 0, 1440));
-        assert_eq!(p.week_status.as_deref(), Some("Moved to Thu"));
-        assert!(d.undo(&mut p));
+        assert_eq!(p.week_ui.status.as_deref(), Some("Moved to Thu"));
+        assert!(week_actions::undo(&mut p));
         assert_eq!(p.events.get("mock-marta").unwrap().day, mock::today());
     }
 
@@ -856,19 +803,19 @@ mod tests {
         assert!(d.pointer_move(&mut p, (tx, ty)));
         assert!(d.pointer_up(&mut p, (tx, ty)));
         // Not committed yet: the prompt is open.
-        let prompt = p.week_prompt.clone().unwrap();
+        let prompt = p.week_ui.prompt.clone().unwrap();
         assert_eq!(prompt.title, "Change recurring event?");
         assert!(prompt.detail.starts_with("Team stand-up · Wed "));
         assert_eq!(p.events.get(id).unwrap().day, mock::today());
         // Cancel keeps the store unchanged.
-        assert!(d.cancel(&mut p));
-        assert!(p.week_prompt.is_none());
+        assert!(week_actions::resolve_prompt(&mut p, 0));
+        assert!(p.week_ui.prompt.is_none());
         assert_eq!(p.events.get(id).unwrap().day, mock::today());
         // Again, this time "All events".
         assert!(d.pointer_down(&p, (px, py)));
         assert!(d.pointer_move(&mut p, (tx, ty)));
         assert!(d.pointer_up(&mut p, (tx, ty)));
-        assert!(d.resolve_prompt(&mut p, 2));
+        assert!(week_actions::resolve_prompt(&mut p, 2));
         let moved_day = p.events.get(id).unwrap().day;
         assert_eq!(moved_day, mock::monday() + 2);
         // Every occurrence shifted by the same day delta and start time.
@@ -879,8 +826,8 @@ mod tests {
             let e = p.events.get(other).unwrap();
             assert_eq!((e.day, e.start), (mock::monday() + offset + delta, start));
         }
-        assert!(p.week_status.as_deref().unwrap().starts_with("Moved to Wed "));
-        assert!(d.undo(&mut p));
+        assert!(p.week_ui.status.as_deref().unwrap().starts_with("Moved to Wed "));
+        assert!(week_actions::undo(&mut p));
         assert_eq!(p.events.get(id).unwrap().day, mock::today());
         assert_eq!(p.events.get("mock-standup-w2").unwrap().day, mock::monday() + 8);
     }
@@ -898,7 +845,7 @@ mod tests {
         let ty = py + 60.0;
         assert!(d.pointer_move(&mut p, (tx, ty)));
         assert!(d.pointer_up(&mut p, (tx, ty)));
-        assert!(d.resolve_prompt(&mut p, 1));
+        assert!(week_actions::resolve_prompt(&mut p, 1));
         assert_eq!(p.events.get(id).unwrap().day, mock::monday() + 2);
         assert_eq!(p.events.get("mock-standup-w2").unwrap().day, mock::monday() + 8);
         assert_eq!(p.events.get("mock-standup-w2").unwrap().start, 510);
@@ -921,7 +868,7 @@ mod tests {
         assert!(!d.pointer_up(&mut p, (g.col_x(2) + 40.0, py - 120.0)));
         let e = p.events.get(id).unwrap();
         assert_eq!((e.day, e.start, e.end), (mock::today(), 960, 1005));
-        assert!(p.week_status.is_none());
+        assert!(p.week_ui.status.is_none());
         // cancel again is a no-op (Escape falls through to the panel)
         assert!(!d.cancel(&mut p));
     }

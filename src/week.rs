@@ -551,7 +551,8 @@ impl Panel {
         if let Some(ov) = overlay.as_ref() {
             self.draw_week_overlay(gfx, ov);
         }
-        if let Some(prompt) = self.week_prompt.clone() {
+        crate::week_actions::draw(self, gfx);
+        if let Some(prompt) = self.week_ui.prompt.clone() {
             self.draw_week_prompt(gfx, &prompt);
         }
     }
@@ -809,13 +810,13 @@ impl Panel {
     }
 
     /// Modal question for recurring events: Cancel / This event / All events.
-    fn draw_week_prompt(&mut self, gfx: &Gfx, p: &week_drag::Prompt) {
+    fn draw_week_prompt(&mut self, gfx: &Gfx, p: &crate::week_actions::Prompt) {
         let w = self.width();
         let h = self.height;
         self.in_content = false;
         self.prims
             .push(Prim::Fill(rect(0.0, 0.0, w, h), 0.0, [0.0, 0.0, 0.0, 0.31]));
-        let labels = ["Cancel", "This event", "All events"];
+        let labels = crate::week_actions::PROMPT_LABELS;
         let bw: Vec<f32> = labels
             .iter()
             .map(|s| gfx.measure(Font::Small, s) + 18.0)
@@ -853,14 +854,18 @@ impl Panel {
         );
         let mut bx = x + 16.0;
         let by = y + box_h - 16.0 - btn_h;
+        let mut buttons = [rect(0.0, 0.0, 0.0, 0.0); 3];
         for (i, label) in labels.iter().enumerate() {
             let br = rect(bx, by, bx + bw[i], by + btn_h);
+            buttons[i] = br;
             let on = self.hov(&br);
             if on {
                 self.prims.push(Prim::Fill(br, 4.0, white(0.08)));
             }
-            if i == 0 {
+            if p.focus == i {
                 self.prims.push(Prim::Stroke(br, 4.0, white(0.85)));
+                self.prims
+                    .push(Prim::Stroke(rect(br.left + 1.0, br.top + 1.0, br.right - 1.0, br.bottom - 1.0), 3.0, white(0.85)));
             }
             self.text(
                 rect(bx + 9.0, by, bx + bw[i] - 4.0, by + btn_h),
@@ -870,6 +875,9 @@ impl Panel {
             );
             self.hit(br, Hit::WeekPrompt(i as u8));
             bx += bw[i] + gap;
+        }
+        if let Some(state) = self.week_ui.prompt.as_mut() {
+            state.buttons = buttons;
         }
     }
 }

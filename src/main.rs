@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient, SetWindowRgn, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGN_OR,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
@@ -481,6 +481,71 @@ impl App {
         self.open_form(f);
     }
 
+    fn open_week_event(&mut self, id: &str, day: i32) {
+        let cals = self.panel.calendars();
+        self.fw.seq += 1;
+        let seq = self.fw.seq;
+        let (f, rule) = if self.panel.mock {
+            let Some(c) = self.panel.events.get(id).cloned() else {
+                return;
+            };
+            let ev = c.to_data();
+            (Form::edit(&ev, c.day, 0, cals, seq), None)
+        } else {
+            let built = {
+                let found = self.panel.store.days.get(&day).and_then(|d| {
+                    d.events
+                        .iter()
+                        .enumerate()
+                        .find(|(_, e)| e.meta.as_ref().is_some_and(|m| m.id == id))
+                });
+                let Some((idx, e)) = found else {
+                    return;
+                };
+                let rule = e.meta.as_ref().and_then(|m| {
+                    m.recurring
+                        .as_ref()
+                        .map(|master| (m.cal.clone(), master.clone()))
+                });
+                (Form::edit(e, day, idx, cals, seq), rule)
+            };
+            built
+        };
+        if let (Some((cal, master)), true) = (rule, self.panel.store.is_live()) {
+            self.sync.send(sync::Cmd::Rule {
+                seq,
+                cal,
+                id: master,
+            });
+        }
+        self.fw.src = None;
+        log("event form opened: edit");
+        self.open_form(f);
+    }
+
+    fn open_week_new(&mut self, day: i32, start: u32) {
+        let p = &self.panel;
+        let others = self.others(day);
+        self.fw.seq += 1;
+        let (start, end) = week_actions::new_event_range(start);
+        let mut f = Form::new_event(day, p.today, p.now, &others, p.calendars(), self.fw.seq);
+        f.start = start;
+        f.end = end;
+        self.fw.src = None;
+        log("event form opened: new");
+        self.open_form(f);
+    }
+
+    fn after_week_actions(&mut self) {
+        if let Some(req) = week_actions::take_open(&mut self.panel) {
+            match req {
+                week_actions::Open::Edit { id, day } => self.open_week_event(&id, day),
+                week_actions::Open::New { day, start } => self.open_week_new(day, start),
+            }
+        }
+        self.update();
+    }
+
     fn open_form(&mut self, f: Form) {
         self.fw.form = Some(f);
         self.fw.mouse = None;
@@ -765,7 +830,12 @@ impl App {
             let title = f.title.trim().to_string();
             let start = if f.all_day { 0 } else { f.start };
             let end = if f.all_day { 1440 } else { f.end.min(1440) };
-            if let Some(id) = f.id.clone() {
+            let week = self.panel.mode == ViewMode::Week;
+            if week {
+                week_actions::form_before(&mut self.panel);
+            }
+            let created = f.id.is_none();
+            let new_id = if let Some(id) = f.id.clone() {
                 let patch = events::EventPatch {
                     title: Some(title),
                     day: Some(f.day),
@@ -777,8 +847,9 @@ impl App {
                     notes: Some(f.notes.clone()),
                 };
                 let _ = self.panel.events.update_event(&id, patch, events::Scope::This);
+                Some(id)
             } else {
-                self.panel.events.create(events::NewEvent {
+                Some(self.panel.events.create(events::NewEvent {
                     title,
                     day: f.day,
                     start,
@@ -787,9 +858,13 @@ impl App {
                     color: f.color,
                     calendar: f.cal.clone(),
                     notes: f.notes.clone(),
-                });
-            }
+                }))
+            };
             log("mock event saved locally");
+            if week {
+                let text = if created { "Created" } else { "Saved" };
+                week_actions::form_after(&mut self.panel, text, new_id.as_deref());
+            }
             self.close_form(true);
             self.set_day(day);
             self.update();
@@ -831,10 +906,17 @@ impl App {
             };
             let id = f.id.clone();
             let day = f.day;
+            let week = self.panel.mode == ViewMode::Week;
+            if week {
+                week_actions::form_before(&mut self.panel);
+            }
             if let Some(id) = id {
                 let _ = self.panel.events.delete_event(&id, events::Scope::This);
             }
             log("mock event deleted locally");
+            if week {
+                week_actions::form_after(&mut self.panel, "Deleted", None);
+            }
             self.close_form(true);
             if self.panel.mode == ViewMode::Day {
                 self.set_day(day);
@@ -1242,9 +1324,9 @@ impl App {
     fn click(&mut self, pos: (f32, f32)) {
         let hit = self.panel.hits_at(Some(pos)).last().copied();
         let mode = self.panel.mode;
-        if self.panel.week_prompt.is_some() {
+        if self.panel.week_ui.prompt.is_some() {
             if let Some(Hit::WeekPrompt(i)) = hit {
-                self.drag.resolve_prompt(&mut self.panel, i);
+                week_actions::resolve_prompt(&mut self.panel, i);
                 self.update();
             }
             return;
@@ -1253,15 +1335,8 @@ impl App {
             self.close_form(false);
         }
         self.panel.focus = hit == Some(Hit::Add);
-        if hit.is_none() && mode == ViewMode::Week && week_actions::click(&mut self.panel, pos) {
-            self.update();
-            return;
-        }
-        if hit == Some(Hit::WeekUndo) {
-            if self.drag.undo(&mut self.panel) {
-                log("week edit undone");
-            }
-            self.update();
+        if mode == ViewMode::Week && week_actions::click(&mut self.panel, pos) {
+            self.after_week_actions();
             return;
         }
         let p = &mut self.panel;
@@ -1424,7 +1499,7 @@ impl App {
         let hit = self.panel.hits_at(Some(pos)).last().copied();
         log(&format!("double click on {hit:?}"));
         if self.panel.mode == ViewMode::Week && week_actions::double_click(&mut self.panel, pos) {
-            self.update();
+            self.after_week_actions();
             return;
         }
         if let Some(Hit::Mail(i)) = hit {
@@ -1495,12 +1570,16 @@ impl App {
     }
 
     fn key(&mut self, vk: u16) {
+        if vk == VK_ESCAPE.0 && self.drag.cancel(&mut self.panel) {
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_DRAG) };
+            self.update();
+            return;
+        }
+        if self.panel.mode == ViewMode::Week && week_actions::key(&mut self.panel, vk) {
+            self.after_week_actions();
+            return;
+        }
         if vk == VK_ESCAPE.0 {
-            if self.drag.cancel(&mut self.panel) {
-                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_DRAG) };
-                self.update();
-                return;
-            }
             if self.fw.form.is_some() {
                 self.close_form(false);
             } else if self.panel.mail_view.is_some() {
@@ -1508,9 +1587,6 @@ impl App {
             } else {
                 self.hide();
             }
-            return;
-        }
-        if self.panel.mode == ViewMode::Week && week_actions::key(&mut self.panel, vk) {
             return;
         }
         if self.panel.focus {
@@ -1581,6 +1657,20 @@ fn clipboard_text() -> String {
         let _ = CloseClipboard();
         out.lines().next().unwrap_or("").to_string()
     }
+}
+
+fn context_pos(hwnd: HWND, lp: LPARAM, dpi: f32) -> Option<(f32, f32)> {
+    let sx = (lp.0 & 0xffff) as u16 as i16 as i32;
+    let sy = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+    if sx == -1 && sy == -1 {
+        return None;
+    }
+    let mut pt = POINT { x: sx, y: sy };
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    let s = dpi / 96.0;
+    Some((pt.x as f32 / s, pt.y as f32 / s))
 }
 
 fn context_menu(hwnd: HWND) {
@@ -1811,6 +1901,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => handled(with_app(|a| {
             let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
             if a.panel.mode == ViewMode::Week {
+                week_actions::dismiss(&mut a.panel);
                 a.panel.scroll_week(-delta * 48.0);
             } else {
                 let max = a.panel.max_scroll();
@@ -1819,6 +1910,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.update();
         })),
         WM_KEYDOWN => handled(with_app(|a| a.key(wp.0 as u16))),
+        WM_CONTEXTMENU => {
+            let ours = with_app(|a| {
+                if !a.visible || a.panel.mode != ViewMode::Week {
+                    return false;
+                }
+                if a.drag.active() {
+                    return true;
+                }
+                if a.panel.week_ui.prompt.is_some() {
+                    week_actions::cancel_prompt(&mut a.panel);
+                    a.update();
+                    return true;
+                }
+                if a.panel.week_ui.menu.is_some() {
+                    week_actions::dismiss(&mut a.panel);
+                    a.update();
+                    return true;
+                }
+                let pos = context_pos(hwnd, lp, a.dpi);
+                if week_actions::context_menu(&mut a.panel, pos) {
+                    a.pin();
+                    a.after_week_actions();
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if ours {
+                Some(LRESULT(0))
+            } else {
+                with_app(|a| a.hide());
+                context_menu(hwnd);
+                Some(LRESULT(0))
+            }
+        }
         WM_CHAR => handled(with_app(|a| a.char(wp.0 as u16))),
         WM_TIMER => handled(with_app(|a| match wp.0 {
             TIMER_FADE => {
