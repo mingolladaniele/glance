@@ -291,6 +291,21 @@ fn cursor_in(r: Option<RECT>) -> bool {
     r.is_some_and(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
 }
 
+fn apply_week_cursor(a: &App) {
+    let id = if a.panel.mode != ViewMode::Week {
+        IDC_ARROW
+    } else {
+        match a.panel.week_cursor {
+            ui::week::Cursor::Move => IDC_SIZEALL,
+            ui::week::Cursor::Resize => IDC_SIZENS,
+            ui::week::Cursor::Arrow => IDC_ARROW,
+        }
+    };
+    unsafe {
+        let _ = SetCursor(Some(LoadCursorW(None, id).unwrap_or_default()));
+    }
+}
+
 fn window_rect(hwnd: HWND) -> Option<RECT> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut r).ok().map(|_| r) }
@@ -1725,6 +1740,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if a.drag.pointer_move(&mut a.panel, pos) {
                     a.update();
                 }
+                apply_week_cursor(a);
                 return;
             }
             if !a.tracking {
@@ -1742,11 +1758,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if a.panel.hits_at(Some(pos)) != before || a.panel.mouse != hover_before {
                 a.update();
             }
+            apply_week_cursor(a);
         })),
         WM_MOUSELEAVE => handled(with_app(|a| {
             a.tracking = false;
             a.panel.mouse = None;
             a.update();
+            apply_week_cursor(a);
         })),
         WM_LBUTTONDOWN => handled(with_app(|a| {
             let pos = a.mouse(lp);
@@ -1768,9 +1786,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.panel.mouse = Some(pos);
                 let changed = a.drag.pointer_up(&mut a.panel, pos);
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_DRAG) };
+                if !a.tracking {
+                    a.tracking = true;
+                    let _ = unsafe {
+                        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        })
+                    };
+                }
                 if changed {
                     a.update();
                 }
+                apply_week_cursor(a);
             }
         })),
         WM_LBUTTONDBLCLK => handled(with_app(|a| {
@@ -1821,15 +1851,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         sync::WM_DATA => handled(with_app(|a| a.data_arrived())),
         sync::WM_REPLY => handled(with_app(|a| a.replies())),
         WM_SETCURSOR if (lp.0 & 0xffff) as u32 == 1 => {
-            let id = with_app(|a| match a.panel.week_cursor {
-                ui::week::Cursor::Move => IDC_SIZEALL,
-                ui::week::Cursor::Resize => IDC_SIZENS,
-                ui::week::Cursor::Arrow => IDC_ARROW,
-            })
-            .unwrap_or(IDC_ARROW);
-            unsafe {
-                let _ = SetCursor(Some(LoadCursorW(None, id).unwrap_or_default()));
-            }
+            with_app(|a| apply_week_cursor(a));
             Some(LRESULT(1))
         }
         WM_DPICHANGED => Some(LRESULT(0)),

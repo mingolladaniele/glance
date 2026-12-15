@@ -697,7 +697,12 @@ impl Panel {
 
     /// Ghost, dashed drop slot and time readout for an active drag.
     fn draw_week_overlay(&mut self, gfx: &Gfx, ov: &week_drag::Overlay) {
-        let vp = rect(0.0, self.week_geom.vp_top, self.width(), self.height);
+        // Timed blocks follow the scrollable grid; all-day blocks live in the band.
+        let vp = if ov.all_day {
+            rect(0.0, super::HEAD_H, self.width(), self.week_geom.vp_top)
+        } else {
+            rect(0.0, self.week_geom.vp_top, self.width(), self.height)
+        };
         self.prims.push(Prim::PushClip(vp));
         self.dashed_rect(ov.target);
         let g = ov.ghost;
