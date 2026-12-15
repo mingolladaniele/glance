@@ -16,6 +16,19 @@ Glance shows today's events, tasks and mails to reply to in one small panel next
 - Hover a mail from the panel or double click it to read it: subject, sender, date, the text and its links. Back (or Esc) returns to the list, Open in Gmail opens the thread, Enter on a selected row opens it too. Hover a mail to reply or archive it: archive removes the mail from the Gmail inbox, and if Gmail refuses the mail stays in the list with the reason. Click a task row to open that task in Todoist.
 - Right click the tray icon for Connect Google, the config file, Start at login and Quit.
 
+## Week view
+
+Click Week in the header to switch from the day list to the full week.
+
+<p align="center"><img src="docs/screenshots/week-actions.png" width="840" alt="Week view after moving an event, with Moved to Wed 11:00 and Undo in the header"></p>
+
+- Drag an event to move it, or drag its top or bottom edge to resize it.
+- Double click an event to edit it, or an empty slot to create a new one.
+- Right click an event for Edit, Duplicate and Delete. Tab and the arrow keys move the selection, Enter edits it, Delete removes it and the Apps key or Shift+F10 opens the menu.
+- Recurring events ask This event or All events before a move or delete. One status line and one undo history cover every change.
+- Events you do not organize and calendars you cannot write are read-only; Duplicate still lands on your own calendar.
+- Changes save to Google Calendar, and Undo reverts them there too. The first write of a session saves the visible week in `%APPDATA%\Glance\backups\<timestamp>.json`; every write appends before and after to `%APPDATA%\Glance\write-log.jsonl`. On a Google error the block is rolled back and the header shows a short "Not saved: ..." line.
+
 ## Install
 
 1. Download `glance-setup-<version>.exe` from [Releases](../../releases) and run it. No admin rights: it installs for your Windows user only.
