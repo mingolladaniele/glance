@@ -660,6 +660,7 @@ pub struct Panel {
     pub week_scroll: f32,
     pub week_geom: week::WeekGeom,
     pub week_boxes: Vec<week::WeekBox>,
+    pub week_ui: crate::week_actions::State,
     pub store: Store,
     pub today: i32,
     pub now: u32,
@@ -724,6 +725,10 @@ fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
 impl Panel {
     pub fn scene(&self) -> (&[Prim], D2D_RECT_F) {
         (&self.prims, rect(0.0, HEAD_H, self.width(), self.height))
+    }
+
+    pub fn push_prim(&mut self, p: Prim) {
+        self.prims.push(p);
     }
 
     pub fn width(&self) -> f32 {
@@ -1042,6 +1047,9 @@ impl Panel {
             Font::Day,
             TEXT,
         );
+        if self.mode == ViewMode::Week {
+            crate::week_actions::draw_status(self, gfx, day_r.left - 8.0);
+        }
         self.tab(day_r, "Day", self.mode == ViewMode::Day, Hit::ModeDay);
         self.tab(week_r, "Week", self.mode == ViewMode::Week, Hit::ModeWeek);
         self.icon_button(prev_r, Ic::Prev, 14.0, Hit::Prev, TEXT3, HOVER);

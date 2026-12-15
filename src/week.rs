@@ -508,6 +508,7 @@ impl Panel {
         self.week_boxes.extend(timed_boxes);
         self.content_h = 0.0;
         self.in_content = false;
+        crate::week_actions::draw(self, gfx);
     }
 
     /// Draw one event block (all-day or timed) and return its interactive rect.
