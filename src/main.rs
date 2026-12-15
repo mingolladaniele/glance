@@ -219,7 +219,14 @@ fn tray(hwnd: HWND, add: bool) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon::tray_icon(size);
-        let tip = if sys::dev() { "Glance dev" } else { "Glance" };
+        let tip = if sys::dev() {
+            std::env::var("GLANCE_TIP")
+                .ok()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Glance dev".to_string())
+        } else {
+            "Glance".to_string()
+        };
         for (d, s) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *d = s;
         }
